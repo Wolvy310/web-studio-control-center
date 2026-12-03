@@ -4,6 +4,7 @@
   "compatibility_date": "2026-12-03",
   "workers_dev": true,
   "preview_urls": false,
+  "keep_vars": true,
   "d1_databases": [{"binding":"DB", "database_name":"web-studio-control-center", "database_id":"805604cc-ab93-47b4-b09c-e3f1d7c38693"}],
   "triggers": {"crons":["*/15 * * * *"]}
 }
