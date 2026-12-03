@@ -33,8 +33,27 @@ async function api(req,env,path){const db=env.DB;const m=req.method;
  if(path==='/api/policy'&&m==='POST'){const b=await body(req);if(!slug(b.site)||typeof b.autoRollback!=='boolean'||b.confirm!==true)throw err('Confirmation et préférence requises.');if(!await row(db,'SELECT id FROM sites WHERE id=?',b.site))throw err('Site introuvable.',404);await run(db,'INSERT INTO maintenance_policy(site,auto_rollback) VALUES(?,?) ON CONFLICT(site) DO UPDATE SET auto_rollback=excluded.auto_rollback',b.site,b.autoRollback?1:0);return json({ok:true,autoRollback:b.autoRollback});}
  if(path==='/api/invite'&&m==='POST'){const b=await body(req),r=await rev(db,b.id),t=token();if(await row(db,'SELECT revision FROM reviews WHERE revision=?',r.id))throw err('Avis déjà enregistré.',409);await run(db,'INSERT INTO invites(revision,token_hash,expires) VALUES(?,?,?) ON CONFLICT(revision) DO UPDATE SET token_hash=excluded.token_hash,expires=excluded.expires',r.id,await sha(t),now()+7*86400000);return json({token:t,expiresDays:7});}
  if(path==='/api/owner-review'&&m==='POST'){const b=await body(req),r=await rev(db,b.id);if(b.confirm!==true||typeof b.note!=='string'||b.note.trim().length<5||b.note.length>1000)throw err('Avis motivé et confirmation requis.');if(!(await checked(r)).ok)throw err('Audit technique bloquant.',409);await run(db,`INSERT INTO reviews(revision,verdict,actor,note,created) VALUES(?,'approve','propriétaire',?,?)`,r.id,b.note,now());return json({ok:true});}
- if(path==='/api/publish'&&m==='POST'){const b=await body(req),r=await rev(db,b.id);if(b.confirm!==true||!Number.isSafeInteger(b.generation)||b.generation<0)throw err('Confirmation et génération requises.');if(!(await checked(r)).ok)throw err('Audit bloquant.',409);const result=await run(db,`UPDATE sites SET active=?,generation=generation+1,health='à surveiller' WHERE id=? AND generation=? AND EXISTS(SELECT 1 FROM reviews WHERE revision=? AND verdict='approve')`,r.id,r.site,b.generation,r.id);if(result.meta.changes!==1)throw err('Avis favorable requis ou version de site obsolète.',409);return json({ok:true,url:'/s/'+r.site+'/'});}
- if(path==='/api/unpublish'&&m==='POST'){const b=await body(req);if(!slug(b.site)||b.confirm!==true||!Number.isSafeInteger(b.generation))throw err('Confirmation requise.');const r=await run(db,"UPDATE sites SET active=NULL,generation=generation+1,health='hors ligne' WHERE id=? AND generation=?",b.site,b.generation);if(r.meta.changes!==1)throw err('État obsolète.',409);return json({ok:true});}
+ if(path==='/api/publish'&&m==='POST'){
+  const b=await body(req),r=await rev(db,b.id);
+  if(b.confirm!==true||!Number.isSafeInteger(b.generation)||b.generation<0)throw err('Confirmation et génération requises.');
+  if(!(await checked(r)).ok)throw err('Audit bloquant.',409);
+  const published=await row(db,`UPDATE sites
+    SET active=?,generation=generation+1,health='à surveiller'
+    WHERE id=? AND generation=? AND EXISTS(
+      SELECT 1 FROM reviews WHERE revision=? AND verdict='approve'
+    ) RETURNING id`,r.id,r.site,b.generation,r.id);
+  if(!published)throw err('Avis favorable requis ou version de site obsolète.',409);
+  return json({ok:true,url:'/s/'+published.id+'/'});
+ }
+ if(path==='/api/unpublish'&&m==='POST'){
+  const b=await body(req);
+  if(!slug(b.site)||b.confirm!==true||!Number.isSafeInteger(b.generation))throw err('Confirmation requise.');
+  const removed=await row(db,`UPDATE sites
+    SET active=NULL,generation=generation+1,health='hors ligne'
+    WHERE id=? AND generation=? RETURNING id`,b.site,b.generation);
+  if(!removed)throw err('État obsolète.',409);
+  return json({ok:true});
+ }
  if(path==='/api/restore'&&m==='POST'){
  const b=await body(req,1800000);if(b.format!=='wsc-restore-site-1'||!slug(b.site?.id)||typeof b.site.name!=='string'||!b.site.name.trim()||b.site.name.length>80||!Array.isArray(b.revisions)||b.revisions.length>8)throw err('Sauvegarde invalide.');
  const stmts=[db.prepare('INSERT INTO sites(id,name) VALUES(?,?)').bind(b.site.id,b.site.name.trim())];
@@ -53,8 +72,9 @@ export async function monitor(env){const db=env.DB;const s=await row(db,'SELECT 
  if(history[0]?.kind==='activation'&&currentId===s.active&&history[1]?.kind==='activation'&&revisionId(previousId)&&previousId!==s.active){
  const previous=await row(db,"SELECT r.* FROM revisions r JOIN reviews v ON v.revision=r.id AND v.verdict='approve' WHERE r.id=? AND r.site=?",previousId,s.id);if(previous&&(await checked(previous)).ok)fallback=previous.id;
  }}
- const update=await run(db,`UPDATE sites SET checked=?,health=?,active=?,generation=generation+? WHERE id=? AND generation=? AND active=? AND (? IS NULL OR EXISTS(SELECT 1 FROM maintenance_policy WHERE site=? AND auto_rollback=1))`,now(),verdict?'intégrité vérifiée':fallback?'version précédente restaurée : intégrité vérifiée':'retiré : intégrité non valide',verdict?s.active:fallback,verdict?0:1,s.id,s.generation,s.active,fallback,s.id);
- return {checked:true,site:s.id,valid:verdict,applied:update.meta.changes===1,action:update.meta.changes!==1?'état modifié simultanément':verdict?'contrôlé':fallback?'retour arrière':'retrait'};
+ const update=await row(db,`UPDATE sites SET checked=?,health=?,active=?,generation=generation+? WHERE id=? AND generation=? AND active=? AND (? IS NULL OR EXISTS(SELECT 1 FROM maintenance_policy WHERE site=? AND auto_rollback=1)) RETURNING id`,now(),verdict?'intégrité vérifiée':fallback?'version précédente restaurée : intégrité vérifiée':'retiré : intégrité non valide',verdict?s.active:fallback,verdict?0:1,s.id,s.generation,s.active,fallback,s.id);
+ const applied=Boolean(update);
+ return {checked:true,site:s.id,valid:verdict,applied,action:!applied?'état modifié simultanément':verdict?'contrôlé':fallback?'retour arrière':'retrait'};
 }
 export async function runScheduled(env){const at=now();try{const health=await installationHealth(env.DB);if(!health.ready)throw Error('Schéma incomplet');const result=await monitor(env);await recordCron(env.DB,at,result.checked?result.action:'aucun site publié');return result;}catch(e){try{await recordCron(env.DB,at,'échec technique — aucun résultat de surveillance confirmé');}catch{}throw e;}}
 export default {async fetch(req,env){const u=new URL(req.url),p=u.pathname;try{
