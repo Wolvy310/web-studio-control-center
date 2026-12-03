@@ -1,10 +1,12 @@
-# Web Studio Control Center 0.3.1
+# Web Studio Control Center 0.3.3
 
 ## Liaison privée avec Web Studio Evolution 0.44
 
 La route `/mcp` permet au plugin de lire des projets, de contrôler des pages, de déposer des brouillons et de conserver des fiches de recherche. La migration `0003_studio.sql` ajoute des tables aux installations existantes. `npm run deploy` applique les migrations D1 puis déploie le Worker. En local, `npm test` utilise une base éphémère. Pour l’essai OAuth, produire le bundle avec `wrangler deploy --dry-run --outdir dist` puis lancer `node tests/studio-oauth-check.mjs`.
 
-Dans le tableau de bord propriétaire, utilise **Liaison avec Web Studio Evolution** pour créer la clé de liaison. Sa valeur est montrée une fois. Le serveur stocke son empreinte. Dans ChatGPT Web, la connexion au serveur `/studio-mcp` utilise OAuth. Saisis la clé de liaison sur la page du Control Center ouverte pour le consentement. La route `/mcp` reste disponible pour les clients qui prennent directement en charge la clé API. La rotation et la révocation prennent effet pour les prochains appels. Les outils de découverte exposent leurs définitions. Les outils de données exigent la clé de liaison. L’administration, les avis et la publication utilisent les accès habituels.
+Dans ChatGPT Web, choisis **Connect** à côté de **Web Studio Control Center**. La page d’autorisation s’ouvre sur le domaine du Control Center. Saisis la clé avec laquelle tu ouvres le tableau de bord, puis clique sur **Autoriser ChatGPT**. Le serveur fournit à ChatGPT un accès OAuth limité au Studio. Les avis et la publication passent par le tableau de bord.
+
+La section **Liaison avec Web Studio Evolution** permet de révoquer cet accès et de créer une clé dédiée pour les clients qui utilisent la route `/mcp` avec une clé API. La révocation et la rotation prennent effet pour les prochains appels.
 
 Un brouillon du plugin exige un audit structurel et un dossier de revue correspondant aux pages exactes. Le dépôt vérifie l’empreinte, les preuves déclarées, les recherches par métier et la version de départ. Le Studio vérifie les pièces originales dans l’environnement qui les produit. Une relance avec la même demande n’ajoute pas de doublon. Les imports manuels conservent leur fonctionnement.
 

@@ -1,6 +1,7 @@
-import { OAuthProvider } from '@cloudflare/workers-oauth-provider';
-import { sha } from './core.js';
-import { activeStudioGrant, studioMcp } from './studio-mcp.js';
+import { AuthorizationError, CimdFetchError, OAuthProvider } from '@cloudflare/workers-oauth-provider';
+import { equal, sha } from './core.js';
+import { activeStudioGrant, ownerStudioGrant, studioMcp } from './studio-mcp.js';
+import { isDigest } from './studio-quality.js';
 
 const resourcePath = '/studio-mcp';
 const authorizePath = '/studio/oauth/authorize';
@@ -9,7 +10,7 @@ const scope = 'studio:workspace';
 const safeHeaders = {
   'Cache-Control': 'no-store',
   'Content-Type': 'text/html; charset=utf-8',
-  'Content-Security-Policy': "default-src 'none'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+  'Content-Security-Policy': "default-src 'none'; form-action 'self' https://chatgpt.com/connector_platform_oauth_redirect https://chatgpt.com/connector/oauth/; base-uri 'none'; frame-ancestors 'none'",
   'X-Robots-Tag': 'noindex, nofollow',
   'X-Content-Type-Options': 'nosniff',
   'Referrer-Policy': 'same-origin',
@@ -27,6 +28,32 @@ function page(title, content, status = 200, cookies) {
   return new Response(`<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport"
     content="width=device-width, initial-scale=1"><title>${title}</title></head>
     <body><main><h1>${title}</h1>${content}</main></body></html>`, { status, headers });
+}
+
+function consentForm(handle, headers) {
+  return page('Relier ChatGPT au Control Center', `
+    <p>Cette autorisation permet à ChatGPT de lire les projets, de déposer des brouillons
+      et de conserver les fiches de recherche. Les avis et la mise en ligne restent accessibles
+      dans le tableau de bord propriétaire.</p>
+    <form method="post" action="${authorizePath}">
+      <input type="hidden" name="handle" value="${handle}">
+      <input type="hidden" name="choice" value="allow">
+      <p><label for="key">Clé d’accès au Control Center</label>
+        <input id="key" name="key" type="password" maxlength="64" autocomplete="current-password"></p>
+      <p>Utilise la clé avec laquelle tu ouvres ton tableau de bord.</p>
+      <button type="submit">Autoriser ChatGPT</button>
+    </form>
+    <form method="post" action="${authorizePath}">
+      <input type="hidden" name="handle" value="${handle}">
+      <input type="hidden" name="choice" value="deny">
+      <button type="submit">Refuser</button>
+    </form>`, 200, headers);
+}
+
+function consentRedirect(location, headers) {
+  headers.set('Location', location);
+  headers.set('Referrer-Policy', 'no-referrer');
+  return new Response(null, { status: 303, headers });
 }
 
 async function smallForm(request) {
@@ -53,6 +80,7 @@ async function consent(request, env) {
   const url = new URL(request.url);
   if (url.pathname !== authorizePath) return new Response(null, { status: 404 });
   const oauth = env.OAUTH_PROVIDER;
+  let step = 'ouvrir';
   try {
     if (request.method === 'GET') {
       if (!isChatGpt(url.searchParams.get('client_id'), 'client') ||
@@ -62,36 +90,35 @@ async function consent(request, env) {
       const auth = await oauth.parseAuthRequest(request);
       const challenge = await oauth.beginConsent(auth);
       if (!/^[a-zA-Z0-9_-]+$/.test(challenge.handle)) throw new Error('Invalid consent handle');
-      return page('Relier ChatGPT au Control Center', `
-        <p>Cette autorisation permet à ChatGPT de lire les projets, de déposer des brouillons
-          et de conserver les fiches de recherche. Les avis et la mise en ligne restent accessibles
-          dans le tableau de bord propriétaire.</p>
-        <p>Crée ou renouvelle ta clé dans <strong>Liaison avec Web Studio Evolution</strong>.</p>
-        <form method="post">
-          <input type="hidden" name="handle" value="${challenge.handle}">
-          <p><label for="key">Clé de liaison</label>
-            <input id="key" name="key" type="password" maxlength="64" autocomplete="off"></p>
-          <button name="choice" value="allow">Autoriser ChatGPT</button>
-          <button name="choice" value="deny">Refuser</button>
-        </form>`, 200, challenge.headers);
+      return consentForm(challenge.handle, challenge.headers);
     }
     if (request.method !== 'POST' || request.headers.get('Origin') !== url.origin) {
       return page('Demande non autorisée', '<p>Rouvre l’écran de connexion.</p>', 403);
     }
     const form = await smallForm(request);
     const handle = form?.get('handle');
-    if (!handle) return page('Demande incomplète', '<p>Rouvre l’écran de connexion.</p>', 400);
-    if (form.get('choice') === 'deny') {
+    const choice = form?.get('choice');
+    if (!handle || !/^[a-zA-Z0-9_-]+$/.test(handle) || (choice !== 'deny' && choice !== 'allow')) {
+      return page('Demande incomplète', '<p>Rouvre l’écran de connexion.</p>', 400);
+    }
+    if (choice === 'deny') {
+      step = 'consentir';
       const denied = await oauth.denyConsent(request, handle);
-      return new Response(null, { status: 302, headers: denied.headers });
+      return consentRedirect(denied.redirectTo, denied.headers);
     }
-    const key = form.get('key') ?? '';
-    const credential = /^[a-f0-9]{64}$/.test(key) ? await sha(key) : null;
-    if (form.get('choice') !== 'allow' || !credential || !await activeStudioGrant(env.DB, credential)) {
-      return page('Clé de liaison invalide ou révoquée',
-        '<p>Vérifie la clé dans le Control Center puis reviens au formulaire de connexion.</p>', 401);
+    step = 'identifier';
+    const key = (form.get('key') ?? '').trim();
+    const owner = isDigest(key) && isDigest(env.ADMIN_TOKEN) && await equal(key, env.ADMIN_TOKEN);
+    const linkCredential = !owner && isDigest(key) ? await sha(key) : null;
+    if (!owner && (!linkCredential || !await activeStudioGrant(env.DB, linkCredential))) {
+      return page('Clé d’accès non reconnue',
+        '<p>Vérifie la clé avec laquelle tu ouvres le tableau de bord, puis relance la connexion depuis ChatGPT.</p>', 401);
     }
+    step = 'consentir';
     const approval = await oauth.approveConsent(request, handle, { scope: [scope] });
+    step = 'délivrer';
+    const credential = owner ? await ownerStudioGrant(env.DB) : linkCredential;
+    if (!credential) throw new Error('Missing Studio grant');
     const { redirectTo } = await oauth.completeAuthorization({
       request: approval.request,
       userId: 'control-center-owner',
@@ -99,11 +126,19 @@ async function consent(request, env) {
       scope: [scope],
       props: { credential },
     });
-    approval.headers.set('Location', redirectTo);
-    approval.headers.set('Referrer-Policy', 'no-referrer');
-    return new Response(null, { status: 302, headers: approval.headers });
-  } catch {
-    return page('Connexion indisponible', '<p>Relance la connexion depuis ChatGPT.</p>', 400);
+    return consentRedirect(redirectTo, approval.headers);
+  } catch (error) {
+    if (error instanceof AuthorizationError && step === 'consentir') {
+      return page('Session d’autorisation expirée ou introuvable',
+        '<p>Repars du bouton de connexion dans ChatGPT et valide dans le même onglet.</p>', 409);
+    }
+    if (error instanceof CimdFetchError) {
+      return page('Vérification de ChatGPT indisponible', '<p>Relance la connexion depuis ChatGPT.</p>', 502);
+    }
+    return page('Connexion indisponible',
+      step === 'délivrer' ? '<p>Le Control Center n’a pas pu délivrer l’autorisation. Relance la connexion depuis ChatGPT.</p>'
+        : '<p>Le Control Center n’a pas pu traiter la demande. Relance la connexion depuis ChatGPT.</p>',
+      503);
   }
 }
 

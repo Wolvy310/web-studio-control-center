@@ -32,6 +32,15 @@ export async function activeStudioGrant(db, credential) {
   return await equal(credential, active.secret_hash) ? active : null;
 }
 
+// Only called after the owner has authenticated and approved an OAuth request.
+export async function ownerStudioGrant(db) {
+  const active = await connection(db);
+  if (active) return active.secret_hash;
+  await db.prepare(`INSERT INTO studio_connection(slot,secret_hash,updated) VALUES(1,?,?)
+    ON CONFLICT(slot) DO NOTHING`).bind(await sha(token()), Date.now()).run();
+  return (await connection(db))?.secret_hash ?? null;
+}
+
 // Called only after the existing owner and origin checks.
 export async function administerStudioLink(request, db, body) {
   if (request.method === 'GET') {
@@ -296,7 +305,7 @@ export async function studioMcp(request, env, oauthCredential) {
   if (message.method === 'initialize') {
     const requested = message.params?.protocolVersion;
     return reply({ protocolVersion: versions.includes(requested) ? requested : versions[0],
-      capabilities: { tools: {} }, serverInfo: { name: 'web-studio-control-center', version: '0.3.2' } });
+      capabilities: { tools: {} }, serverInfo: { name: 'web-studio-control-center', version: '0.3.3' } });
   }
   if (message.method === 'ping') return reply({});
   if (message.method === 'tools/list') return reply({ tools: listing });
