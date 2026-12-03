@@ -1,6 +1,7 @@
 import {pack,audit,sha,token,equal,slug,revisionId,filename,MAX_BYTES,PUBLIC_CSP} from './core.js';
 import {installationHealth,recordCron} from './installation.js';
 import {HTML,JS,CSS,ZIP} from './ui.js';
+import {administerStudioLink,studioMcp} from './studio-mcp.js';
 const headers={'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer','X-Frame-Options':'DENY','Permissions-Policy':'camera=(), microphone=(), geolocation=()'};
 const json=(o,status=200)=>new Response(JSON.stringify(o),{status,headers:{...headers,'Content-Type':'application/json; charset=utf-8','X-Robots-Tag':'noindex, nofollow'}});
 const text=(o,type,status=200,extra={})=>new Response(o,{status,headers:{...headers,'Content-Type':type,...extra}});
@@ -25,6 +26,11 @@ async function api(req,env,path){const db=env.DB;const m=req.method;
  if(path==='/api/setup'&&m==='POST'){const b=await body(req);if(b.confirm!==true)throw err('Confirmation requise.');const health=await installationHealth(db);if(!health.ready)throw err('Installation incomplète : terminer le déploiement Cloudflare et ses migrations.',503);return json({ok:true,health});}
  if(path==='/api/health'&&m==='GET')return json(await installationHealth(db));
  if(m==='POST'&&!(await installationHealth(db)).ready)throw err('Installation incomplète : terminer le déploiement Cloudflare et ses migrations.',503);
+ if(path==='/api/studio-link'&&(m==='GET'||m==='POST')){
+  const b=m==='POST'?await body(req,4000):null;
+  try{return json(await administerStudioLink(req,db,b),200);}
+  catch(e){if(e.status)throw e;throw err('Liaison indisponible : appliquer la migration Studio du Control Center.',503);}
+ }
  if(path==='/api/sites'&&m==='GET')return json({sites:await all(db,'SELECT * FROM sites ORDER BY name'),limits:{sites:5,revisions:8,pages:8,bytes:MAX_BYTES},cloudVerified:false});
  if(path==='/api/sites'&&m==='POST'){const b=await body(req);if(!slug(b.id)||typeof b.name!=='string'||!b.name.trim()||b.name.length>80)throw err('Nom ou identifiant invalide.');await run(db,'INSERT INTO sites(id,name) VALUES(?,?)',b.id,b.name.trim());return json({ok:true},201);}
  if(path==='/api/import'&&m==='POST'){const b=await body(req);if(!slug(b.site))throw err('Site invalide.');if(!await row(db,'SELECT id FROM sites WHERE id=?',b.site))throw err('Site introuvable.',404);let p;try{p=pack(b.files);}catch(e){throw err(e.message);}const id=token().slice(0,32),hash=await sha(p);await db.batch([db.prepare('INSERT INTO revisions(id,site,created,body,hash) VALUES(?,?,?,?,?)').bind(id,b.site,now(),p,hash),event(db,b.site,'import',id)]);return json({id,audit:audit(p)},201);}
@@ -78,6 +84,7 @@ export async function monitor(env){const db=env.DB;const s=await row(db,'SELECT 
 }
 export async function runScheduled(env){const at=now();try{const health=await installationHealth(env.DB);if(!health.ready)throw Error('Schéma incomplet');const result=await monitor(env);await recordCron(env.DB,at,result.checked?result.action:'aucun site publié');return result;}catch(e){try{await recordCron(env.DB,at,'échec technique — aucun résultat de surveillance confirmé');}catch{}throw e;}}
 export default {async fetch(req,env){const u=new URL(req.url),p=u.pathname;try{
+ if(p==='/mcp')return await studioMcp(req,env);
  if(p.startsWith('/api/'))return await api(req,env,p);
  if(req.method!=='GET')return json({error:'Méthode interdite.'},405);
  if(p==='/'||p==='/review')return text(HTML,'text/html; charset=utf-8',200,{'X-Robots-Tag':'noindex, nofollow','Content-Security-Policy':"default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-src blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"});

@@ -1,4 +1,16 @@
-# Web Studio Control Center 0.2.0 — pilote, non déployé
+# Web Studio Control Center 0.3.0
+
+## Liaison privée avec Web Studio Evolution 0.44
+
+La route `/mcp` permet au plugin de lire des projets, de contrôler des pages, de déposer des brouillons et de conserver des fiches de recherche. La migration `0003_studio.sql` ajoute des tables aux installations existantes. `npm run deploy` applique les migrations D1 puis déploie le Worker. En local, `npm test` utilise une base éphémère.
+
+Dans le tableau de bord propriétaire, utilise **Liaison avec Web Studio Evolution** pour créer la clé de liaison. Sa valeur est montrée une fois. Le serveur stocke son empreinte. Enregistre-la dans la connexion du plugin via le champ prévu pour la clé API. La rotation et la révocation prennent effet pour les prochains appels. Les outils de découverte exposent leurs définitions. Les outils de données exigent la clé de liaison. L’administration, les avis et la publication utilisent les accès habituels.
+
+Un brouillon du plugin exige un audit structurel et un dossier de revue correspondant aux pages exactes. Le dépôt vérifie l’empreinte, les preuves déclarées, les recherches par métier et la version de départ. Le Studio vérifie les pièces originales dans l’environnement qui les produit. Une relance avec la même demande n’ajoute pas de doublon. Les imports manuels conservent leur fonctionnement.
+
+Les images raster PNG, JPEG et WebP peuvent être incorporées en données dans les pages HTML. Les ressources distantes, les scripts et les formulaires restent bloqués sur cet hébergement de brouillons statiques. Les limites de taille des pages s’appliquent aux images incorporées.
+
+## Documentation historique du pilote 0.2
 
 Administration en français depuis un navigateur, destinée à Cloudflare Workers Free + D1. Aucun logiciel Windows ou commande utilisateur requis pour le parcours cloud prévu. Cette version est un projet source **non déployé**, pas une URL publique opérationnelle. Tests effectués avec Node 22.16 et SQLite en mémoire, non avec D1 en production. Chromium a démarré avec son bac à sable, mais la navigation locale a été bloquée par la politique de l'environnement (`ERR_BLOCKED_BY_ADMINISTRATOR`). Ne pas publier de site réel ou de données sensibles avant qualification.
 

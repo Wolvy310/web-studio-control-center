@@ -12,6 +12,15 @@ export function pack(files){
  if(!names.has('index.html'))throw Error('Page index.html manquante.');
  const body=JSON.stringify(clean);if(enc.encode(body).length>MAX_BYTES)throw Error('Site trop volumineux : maximum 200 Ko.');return body;
 }
+const embeddedImage=/((?:<img\b[^<>]*?\s))src\s*=\s*(["'])data:image\/(png|jpeg|webp);base64,([A-Za-z0-9+/]+={0,2})\2/gi;
+function rasterSource(mime, bytes) {
+ if(bytes.length<16||bytes.length%4!==0)return false;
+ let head;
+ try{head=atob(bytes.slice(0,16));}catch{return false;}
+ if(mime==='png')return head.startsWith('\x89PNG\r\n\x1a\n');
+ if(mime==='jpeg')return head.startsWith('\xff\xd8\xff');
+ return head.startsWith('RIFF')&&head.slice(8)==='WEBP';
+}
 export function audit(body){
  const pages=JSON.parse(body), names=new Set(pages.map(x=>x.name)), errors=[], warnings=[];
  for(const {name,html} of pages){
@@ -22,7 +31,9 @@ export function audit(body){
  if(!/<meta\b[^>]*name=["']description["'][^>]*content=["'][^"']+["']/i.test(html))fail('description absente');
  if(/<\s*(script|form|iframe|frame|object|embed|base|link|input|textarea|button|video|audio|foreignObject)\b/i.test(html)||/\bon[a-z]+\s*=/i.test(html)||/<meta\b[^>]*http-equiv/i.test(html))fail('contenu actif ou ressource non autorisée');
  if(/(?:@import|url\s*\()/i.test(html))fail('référence CSS externe ou non prise en charge');
- if(/\b(?:src|srcset|action|poster|ping)\s*=/i.test(html))fail('média externe ou attribut non pris en charge');
+ const media=html.replace(embeddedImage,(attribute,prefix,quote,mime,bytes)=>
+  rasterSource(mime.toLowerCase(),bytes)?prefix:attribute);
+ if(/\b(?:src|srcset|action|poster|ping)\s*=/i.test(media))fail('média externe ou attribut non pris en charge');
  for(const m of html.matchAll(/\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi)){
  const raw=m[1]??m[2]??m[3]; if(!/^(?:#[a-zA-Z0-9_-]+|[a-z0-9][a-z0-9_-]{0,60}\.html(?:#[a-zA-Z0-9_-]+)?)$/.test(raw)){fail('lien non pris en charge');continue;} const target=raw.split('#')[0];if(target&&!names.has(target))fail('lien interne introuvable : '+target);
  }
