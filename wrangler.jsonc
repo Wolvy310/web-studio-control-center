@@ -1,0 +1,9 @@
+{
+  "name": "web-studio-control-center",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-03",
+  "workers_dev": true,
+  "preview_urls": false,
+  "d1_databases": [{"binding":"DB", "database_name":"web-studio-control-center"}],
+  "triggers": {"crons":["*/15 * * * *"]}
+}

@@ -1,0 +1,12 @@
+CREATE TABLE IF NOT EXISTS sites(id TEXT PRIMARY KEY, name TEXT NOT NULL, active TEXT, generation INTEGER NOT NULL DEFAULT 0, checked INTEGER NOT NULL DEFAULT 0, health TEXT NOT NULL DEFAULT 'non vérifié');
+CREATE TABLE IF NOT EXISTS revisions(id TEXT PRIMARY KEY, site TEXT NOT NULL REFERENCES sites(id), created INTEGER NOT NULL, body TEXT NOT NULL, hash TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS revisions_site ON revisions(site,created);
+CREATE TABLE IF NOT EXISTS reviews(revision TEXT PRIMARY KEY REFERENCES revisions(id), verdict TEXT NOT NULL CHECK(verdict IN ('approve','reject')), actor TEXT NOT NULL, note TEXT NOT NULL, created INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS invites(revision TEXT PRIMARY KEY REFERENCES revisions(id), token_hash TEXT UNIQUE NOT NULL, expires INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY AUTOINCREMENT, site TEXT NOT NULL REFERENCES sites(id), kind TEXT NOT NULL, detail TEXT NOT NULL, created INTEGER NOT NULL);
+CREATE TRIGGER IF NOT EXISTS site_cap BEFORE INSERT ON sites WHEN (SELECT count(*) FROM sites)>=5 BEGIN SELECT RAISE(ABORT,'quota sites'); END;
+CREATE TRIGGER IF NOT EXISTS revision_cap BEFORE INSERT ON revisions WHEN (SELECT count(*) FROM revisions WHERE site=NEW.site)>=8 BEGIN SELECT RAISE(ABORT,'quota revisions'); END;
+CREATE TRIGGER IF NOT EXISTS event_cap AFTER INSERT ON events BEGIN DELETE FROM events WHERE id IN (SELECT id FROM events ORDER BY id DESC LIMIT -1 OFFSET 200); END;
+CREATE TRIGGER IF NOT EXISTS revision_immutable BEFORE UPDATE ON revisions BEGIN SELECT RAISE(ABORT,'revision immutable'); END;
+CREATE TRIGGER IF NOT EXISTS review_immutable BEFORE UPDATE ON reviews BEGIN SELECT RAISE(ABORT,'review immutable'); END;
+CREATE TRIGGER IF NOT EXISTS active_history AFTER UPDATE OF generation ON sites WHEN NEW.generation<>OLD.generation BEGIN INSERT INTO events(site,kind,detail,created) VALUES(NEW.id,CASE WHEN NEW.active IS NULL THEN 'retrait' ELSE 'activation' END,coalesce(NEW.active,'')||' · génération '||NEW.generation,unixepoch()*1000); END;
