@@ -55,15 +55,20 @@ try {
   const consent = await worker.dispatchFetch(metadata.authorization_endpoint + '?' + query);
   const html = await consent.text();
   assert.equal(consent.status, 200, html.slice(0, 360));
+  assert.equal(consent.headers.get('Referrer-Policy'), 'same-origin');
   const cookies = consent.headers.getSetCookie().map(value => value.split(';')[0]).join('; ');
   const handle = html.match(/name="handle" value="([^"]+)"/)?.[1];
   assert.ok(cookies && handle);
-  const approve = await worker.dispatchFetch(metadata.authorization_endpoint, {
+  const submitConsent = requestOrigin => worker.dispatchFetch(metadata.authorization_endpoint, {
     method: 'POST', redirect: 'manual',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded', Origin: origin, Cookie: cookies },
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded', Origin: requestOrigin, Cookie: cookies },
     body: new URLSearchParams({ choice: 'allow', key: pairKey, handle }),
   });
+  assert.equal((await submitConsent('null')).status, 403);
+  assert.equal((await submitConsent('https://other.invalid')).status, 403);
+  const approve = await submitConsent(origin);
   assert.equal(approve.status, 302, (await approve.clone().text()).slice(0, 360));
+  assert.equal(approve.headers.get('Referrer-Policy'), 'no-referrer');
   const redirect = new URL(approve.headers.get('Location'));
   assert.equal(redirect.origin + redirect.pathname, callback);
   assert.equal(redirect.searchParams.get('state'), 'local-test');

@@ -296,7 +296,7 @@ export async function studioMcp(request, env, oauthCredential) {
   if (message.method === 'initialize') {
     const requested = message.params?.protocolVersion;
     return reply({ protocolVersion: versions.includes(requested) ? requested : versions[0],
-      capabilities: { tools: {} }, serverInfo: { name: 'web-studio-control-center', version: '0.3.1' } });
+      capabilities: { tools: {} }, serverInfo: { name: 'web-studio-control-center', version: '0.3.2' } });
   }
   if (message.method === 'ping') return reply({});
   if (message.method === 'tools/list') return reply({ tools: listing });
