@@ -26,6 +26,12 @@ function connection(db) {
   return select(db, 'SELECT secret_hash, updated FROM studio_connection WHERE slot = 1');
 }
 
+export async function activeStudioGrant(db, credential) {
+  const active = await connection(db);
+  if (!active) return null;
+  return await equal(credential, active.secret_hash) ? active : null;
+}
+
 // Called only after the existing owner and origin checks.
 export async function administerStudioLink(request, db, body) {
   if (request.method === 'GET') {
@@ -266,7 +272,7 @@ const toolResult = (data, isError = false) => ({
   ...(isError ? { isError: true } : {}),
 });
 
-export async function studioMcp(request, env) {
+export async function studioMcp(request, env, oauthCredential) {
   const origin = request.headers.get('Origin');
   if (origin && origin !== new URL(request.url).origin && origin !== 'https://chatgpt.com') {
     return json({ error: 'Origine non autorisée.' }, 403);
@@ -290,17 +296,17 @@ export async function studioMcp(request, env) {
   if (message.method === 'initialize') {
     const requested = message.params?.protocolVersion;
     return reply({ protocolVersion: versions.includes(requested) ? requested : versions[0],
-      capabilities: { tools: {} }, serverInfo: { name: 'web-studio-control-center', version: '0.3.0' } });
+      capabilities: { tools: {} }, serverInfo: { name: 'web-studio-control-center', version: '0.3.1' } });
   }
   if (message.method === 'ping') return reply({});
   if (message.method === 'tools/list') return reply({ tools: listing });
   if (message.method !== 'tools/call') return bad(-32601, 'Méthode inconnue.');
 
   const supplied = secretFrom(request);
-  if (!supplied) return json({ error: 'Clé de liaison requise.' }, 401, challenge);
+  if (!supplied && !oauthCredential) return json({ error: 'Clé de liaison requise.' }, 401, challenge);
   try {
-    const active = await connection(env.DB);
-    if (!active || !await equal(await sha(supplied), active.secret_hash)) {
+    const active = await activeStudioGrant(env.DB, oauthCredential ?? await sha(supplied));
+    if (!active) {
       return json({ error: 'Clé de liaison invalide ou révoquée.' }, 401, challenge);
     }
     const options = message.params;

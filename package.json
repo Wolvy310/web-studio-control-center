@@ -1,6 +1,6 @@
 {
   "name": "web-studio-control-center",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "private": true,
   "type": "module",
   "scripts": {
@@ -15,11 +15,14 @@
   "cloudflare": {
     "bindings": {
       "ADMIN_TOKEN": {
-        "description": "Clé privée de 64 caractères hexadécimaux aléatoires. Ne jamais utiliser un exemple ni partager cette clé."
+        "description": "Cl\u00e9 priv\u00e9e de 64 caract\u00e8res hexad\u00e9cimaux al\u00e9atoires. Ne jamais utiliser un exemple ni partager cette cl\u00e9."
       }
     }
   },
   "engines": {
     "node": ">=22.16.0"
+  },
+  "dependencies": {
+    "@cloudflare/workers-oauth-provider": "1.4.0"
   }
 }

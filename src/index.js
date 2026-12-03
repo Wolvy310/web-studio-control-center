@@ -83,7 +83,11 @@ export async function monitor(env){const db=env.DB;const s=await row(db,'SELECT 
  return {checked:true,site:s.id,valid:verdict,applied,action:!applied?'état modifié simultanément':verdict?'contrôlé':fallback?'retour arrière':'retrait'};
 }
 export async function runScheduled(env){const at=now();try{const health=await installationHealth(env.DB);if(!health.ready)throw Error('Schéma incomplet');const result=await monitor(env);await recordCron(env.DB,at,result.checked?result.action:'aucun site publié');return result;}catch(e){try{await recordCron(env.DB,at,'échec technique — aucun résultat de surveillance confirmé');}catch{}throw e;}}
-export default {async fetch(req,env){const u=new URL(req.url),p=u.pathname;try{
+export default {async fetch(req,env,ctx){const u=new URL(req.url),p=u.pathname;try{
+ if(p==='/studio-mcp'||p.startsWith('/studio/oauth/')||p==='/.well-known/oauth-authorization-server'||
+    p==='/.well-known/oauth-protected-resource'||p==='/.well-known/oauth-protected-resource/studio-mcp'){
+  const {studioOAuth}=await import('./studio-oauth.js');return await studioOAuth(req,env,ctx);
+ }
  if(p==='/mcp')return await studioMcp(req,env);
  if(p.startsWith('/api/'))return await api(req,env,p);
  if(req.method!=='GET')return json({error:'Méthode interdite.'},405);
