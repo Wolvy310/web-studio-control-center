@@ -1,4 +1,4 @@
-# Web Studio Control Center 0.4.0
+# Web Studio Control Center 0.4.1
 
 ## Liaison privée avec Web Studio Evolution 0.44
 

@@ -1,7 +1,7 @@
 import { audit, enc, pack, sha, slug, token } from './core.js';
 import { checkoutDestination, checkoutLinks } from './checkout.js';
 
-export const revenueVersion = '0.4.0';
+export const revenueVersion = '0.4.1';
 const day = 86400000;
 const sources = ['csv', 'helloasso'];
 const kinds = ['payment', 'refund', 'fee', 'cost'];

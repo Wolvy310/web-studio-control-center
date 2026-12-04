@@ -181,3 +181,22 @@ test('Un brouillon déjà en cours empêche de créer une version concurrente', 
   assert.deepEqual(await runGrowth(instance.DB), { state: 'pending' });
   assert.equal(instance.sqlite.prepare('SELECT count(*) n FROM revisions').get().n, 2);
 });
+
+test('La liaison existante lit les agrégats sans ouvrir les réglages ni le journal privé', async () => {
+  const instance = await setup(true);
+  await config(instance, { channel: 'csv', autoDrafts: true });
+  const entries = [record('vente-privee', 1500)];
+  await request(instance, '/api/revenue/import', { site, entries });
+  const link = await request(instance, '/api/studio-link', { confirm: true, action: 'rotate' });
+  const key = (await link.json()).key;
+  const rpc = (name, args = {}) => worker.fetch(new Request('https://center.test/mcp', { method: 'POST',
+    headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
+  }), instance).then(response => response.json()).then(data => JSON.parse(data.result.content[0].text));
+  assert.deepEqual((await rpc('studio_status')).revenue.targets, [site]);
+  for (const data of [(await rpc('studio_project', { site })).revenue, await rpc('studio_revenue', { site })]) {
+    assert.equal(data.live.net, 1500);
+    assert.ok(!Object.hasOwn(data, 'configured'));
+    assert.ok(!JSON.stringify(data).includes('vente-privee'));
+  }
+});

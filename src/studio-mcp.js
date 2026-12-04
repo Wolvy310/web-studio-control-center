@@ -97,7 +97,26 @@ async function getSite(db, opts) {
     LEFT JOIN reviews v ON v.revision = r.id
     LEFT JOIN studio_draft_reviews q ON q.revision = r.id
     WHERE r.site = ? ORDER BY r.created DESC, r.rowid DESC`, opts.site);
-  return { site, latest: revisions[0]?.id ?? null, revisions };
+  const project = { site, latest: revisions[0]?.id ?? null, revisions };
+  try {
+    const revenue = await select(db, `SELECT site FROM revenue_settings WHERE site=?
+      UNION ALL SELECT site FROM revenue_entries WHERE site=? LIMIT 1`, site.id, site.id);
+    if (revenue) project.revenue = await readRevenue(db, site.id);
+  } catch {
+    project.revenue = { available: false, reason: 'Agrégats indisponibles pour ce projet.' };
+  }
+  return project;
+}
+
+async function status(db) {
+  let revenue;
+  try {
+    const [health, targets] = await Promise.all([growthHealth(db), growthTargets(db)]);
+    revenue = { available: true, maintenance: health.last, targets: targets.sites.map((site) => site.id) };
+  } catch {
+    revenue = { available: false };
+  }
+  return { connected: true, staticOnly: true, publication: 'owner', reportFormat, version: revenueVersion, revenue };
 }
 
 async function readRevision(db, opts) {
@@ -254,7 +273,7 @@ const write = { readOnlyHint: false, destructiveHint: false, idempotentHint: tru
 
 const tools = {
   studio_status: ['Confirmer la liaison privée et les limites du Control Center.',
-    objects({}, []), read, async () => ({ connected: true, staticOnly: true, publication: 'owner', reportFormat, version: revenueVersion })],
+    objects({}, []), read, status],
   studio_project: ['Lire les versions du site demandé et identifier la version de départ.',
     objects({ site: string }, ['site']), read, getSite],
   studio_revision: ['Relire les fichiers, contrôles et preuves d’une version du site demandé.',
