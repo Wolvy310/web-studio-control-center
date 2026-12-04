@@ -5,7 +5,8 @@ export const revenueHtml = `
     <button id="revenue-refresh">Actualiser les revenus</button>
   </div>
   <label for="revenue-source">Données affichées</label>
-  <select id="revenue-source"><option value="csv">Import CSV en euros</option><option value="helloasso">Notifications HelloAsso</option></select>
+  <select id="revenue-source"><option value="csv">Relevés importés en euros</option><option value="stripe">Paiements Stripe reliés à ce site</option></select>
+  <p class="meta" id="revenue-context"></p>
   <p id="revenue-state" aria-live="polite"></p>
   <dl class="revenue-metrics" id="revenue-metrics"></dl>
   <p id="revenue-compare"></p>
@@ -16,25 +17,32 @@ export const revenueHtml = `
   <button class="primary" id="revenue-draft" hidden>Créer le brouillon avec le bouton de paiement</button>
   <p class="meta" id="revenue-check"></p>
   <details>
-    <summary>Configurer les revenus et les brouillons automatiques</summary>
-    <label for="revenue-checkout">Lien public de paiement du site</label>
-    <input id="revenue-checkout" type="url" maxlength="300" placeholder="https://www.helloasso.com/associations/…">
+    <summary>Exploitant, paiement et brouillons automatiques</summary>
+    <label for="revenue-project-scope">Contexte du site</label>
+    <select id="revenue-project-scope"><option value="">Sélectionner</option><option value="personal">Projet personnel</option><option value="business">Activité professionnelle</option><option value="association">Association</option><option value="client">Projet client</option></select>
+    <label for="revenue-operator">Nom de l’exploitant qui reçoit les paiements</label>
+    <input id="revenue-operator" type="text" maxlength="100" autocomplete="off">
+    <label for="revenue-checkout">Lien public de l’offre, si un prestataire a été choisi</label>
+    <input id="revenue-checkout" type="url" maxlength="300" autocomplete="off">
+    <p class="meta">Formats pris en charge pour les pages hébergées : Stripe Payment Links, liens PayPal et Mollie. Choisissez le lien de l’exploitant de ce site.</p>
     <label for="revenue-channel">Source principale des revenus</label>
-    <select id="revenue-channel"><option value="csv">Import CSV</option><option value="helloasso">HelloAsso en direct</option></select>
-    <div id="revenue-helloasso" hidden>
-      <label for="revenue-signature">Clé de signature HelloAsso, pour les partenaires</label>
+    <select id="revenue-channel"><option value="csv">Import CSV, tout prestataire</option><option value="stripe">Notifications Stripe pour les paiements ponctuels</option></select>
+    <div id="revenue-stripe" hidden>
+      <label for="revenue-stripe-link">Identifiant Stripe du lien ci-dessus (plink_…)</label>
+      <input id="revenue-stripe-link" type="text" maxlength="126" autocomplete="off">
+      <label for="revenue-signature">Clé de signature de cette adresse Stripe</label>
       <input id="revenue-signature" type="password" autocomplete="off" maxlength="512">
       <p class="meta" id="revenue-hook-status"></p>
-      <label for="revenue-hook">Adresse de notification à enregistrer dans HelloAsso</label>
+      <label for="revenue-hook">Adresse à enregistrer dans Stripe</label>
       <input id="revenue-hook" type="url" readonly>
     </div>
-    <label class="revenue-checkbox"><input type="checkbox" id="revenue-auto"> Préparer automatiquement un brouillon si le lien de paiement manque</label>
+    <label class="revenue-checkbox"><input type="checkbox" id="revenue-auto"> Autoriser les brouillons automatiques pour ce site</label>
     <p class="meta">Les brouillons restent privés jusqu’à l’avis et à la publication par le propriétaire.</p>
     <button id="revenue-save" class="primary">Enregistrer les réglages</button>
   </details>
   <details>
     <summary>Importer des opérations depuis un CSV</summary>
-    <p>Téléchargez le modèle. Utilisez des références d’opération uniques sans nom ni adresse e-mail. Jusqu’à 40 lignes par import.</p>
+    <p>Adaptez au modèle le relevé de cet exploitant et de ce site. Utilisez des références uniques sans nom ni adresse e-mail. Jusqu’à 1 000 opérations par fichier.</p>
     <p class="meta">Types prévus : vente, remboursement, frais, coût. Indiquez oui, non ou inconnu pour la récurrence des ventes. Saisissez des montants positifs en euros.</p>
     <button id="revenue-template">Télécharger le modèle CSV</button>
     <label for="revenue-file">Fichier CSV d’opérations</label>
@@ -64,26 +72,32 @@ export const revenueJs = String.raw`
 let revenueSite = null;
 let revenueBase = null;
 let revenueRead = 0;
+let revenuePolling = false;
 const euro = new Intl.NumberFormat('fr-FR', {style:'currency',currency:'EUR'});
 const formatDate = new Intl.DateTimeFormat('fr-FR',{dateStyle:'short',timeStyle:'short'});
 const dayUtc = new Intl.DateTimeFormat('fr-FR',{dateStyle:'short',timeZone:'UTC'});
 
 function showRevenueConfig(data) {
+  $('revenue-project-scope').value = data.scope ?? '';
+  $('revenue-operator').value = data.operator ?? '';
   $('revenue-checkout').value = data.checkout;
   $('revenue-channel').value = data.source;
   $('revenue-auto').checked = data.autoDrafts;
   $('revenue-signature').value = '';
-  $('revenue-helloasso').hidden = data.source !== 'helloasso';
+  $('revenue-stripe').hidden = data.source !== 'stripe';
+  $('revenue-stripe-link').value = data.stripeLink ?? '';
   $('revenue-hook').value = data.endpoint ? location.origin + data.endpoint : '';
   $('revenue-hook-status').textContent = data.signatureStored
     ? 'Clé de signature enregistrée. Laissez vide pour la conserver.'
-    : 'Mode association : laissez la clé vide. Enregistrez pour obtenir l’adresse utilisée dans HelloAsso, rubrique Intégrations et API.';
+    : 'Comparez le lien et l’identifiant dans le même compte Stripe. Enregistrez pour obtenir l’adresse de notification, puis ajoutez sa clé de signature.';
   $('revenue-check').textContent = data.lastCheck ? 'Dernier contrôle du site le ' + formatDate.format(data.lastCheck) + '. ' + data.lastResult : '';
 }
 
 async function loadRevenue(id, reset = false) {
   const serial = ++revenueRead;
   if (reset) {
+    revenuePolling = false;
+    $('revenue-context').textContent = '';
     $('revenue-state').textContent = 'Chargement des revenus…';
     $('revenue-received').textContent = '';
     $('revenue-metrics').replaceChildren();
@@ -99,18 +113,20 @@ async function loadRevenue(id, reset = false) {
     const data = await api('/api/revenue?site=' + encodeURIComponent(id) + source);
     if (current?.id !== id || serial !== revenueRead) return;
     revenueSite = id;
+    revenuePolling = data.source === 'stripe' && data.configured.signatureStored;
     if (reset) showRevenueConfig(data.configured);
     $('revenue-source').value = data.source;
+    $('revenue-context').textContent = data.context ? 'Exploitant déclaré : ' + data.context.operator : 'Exploitant à renseigner dans les réglages de ce site.';
     $('revenue-check').textContent = data.configured.lastCheck
       ? 'Dernier contrôle du site le ' + formatDate.format(data.configured.lastCheck) + '. ' + data.configured.lastResult : '';
     $('revenue-received').textContent = data.lastReceipt ? 'Dernière opération reçue le ' + formatDate.format(data.lastReceipt) : '';
     $('revenue-state').textContent = data.live.entries ? '30 derniers jours glissants' : 'Aucune opération enregistrée sur les 30 derniers jours pour cette source.';
-    if (data.source === 'helloasso' && !data.lastReceipt) {
-      $('revenue-state').textContent += ' En attente d’une première notification HelloAsso vérifiée.';
+    if (data.source === 'stripe' && !data.lastReceipt) {
+      $('revenue-state').textContent += data.configured.signatureStored ? ' En attente d’une première opération Stripe attribuée.' : ' Flux Stripe à configurer pour ce site.';
     }
     const metrics = [['Ventes', data.live.gross], ['Remboursements', data.live.refunds], ['Revenu après remboursements', data.live.net]];
-    if (data.source === 'csv') metrics.push(['Frais et coûts saisis', data.live.fees + data.live.costs], ['Solde sur données saisies', data.live.balance]);
-    metrics.push(['Ventes récurrentes identifiées', data.live.unknownRecurring ? null : data.live.recurringGross]);
+    if (data.source === 'csv') metrics.push(['Frais et coûts saisis', data.live.fees + data.live.costs], ['Solde sur données saisies', data.live.balance],
+      ['Ventes récurrentes identifiées', data.live.unknownRecurring ? null : data.live.recurringGross]);
     $('revenue-metrics').replaceChildren(...(data.live.entries ? metrics.map(([label, amount]) => {
       const box = el('div');
       box.append(el('dt', label), el('dd', amount === null ? 'Indéterminé' : euro.format(amount / 100)));
@@ -139,7 +155,7 @@ function parseRevenueCsv(text) {
   if (cells(rows.shift()).join(';').toLowerCase() !== 'reference;date;type;montant;recurrence') {
     throw Error('En-tête CSV attendu : reference;date;type;montant;recurrence');
   }
-  if (!rows.length || rows.length > 40) throw Error('Importez 1 à 40 opérations par lot.');
+  if (!rows.length || rows.length > 1000) throw Error('Importez 1 à 1 000 opérations par fichier.');
   const kinds = new Map([['vente','payment'],['remboursement','refund'],['frais','fee'],['coût','cost'],['cout','cost']]);
   const recurrence = new Map([['',null],['inconnu',null],['oui',true],['non',false]]);
   return rows.map((line, i) => {
@@ -156,11 +172,15 @@ function parseRevenueCsv(text) {
 
 $('revenue-source').onchange = () => current && loadRevenue(current.id);
 $('revenue-refresh').onclick = () => current && task(() => loadRevenue(current.id));
-$('revenue-channel').onchange = () => { $('revenue-helloasso').hidden = $('revenue-channel').value !== 'helloasso'; };
+$('revenue-channel').onchange = () => {
+  $('revenue-stripe').hidden = $('revenue-channel').value !== 'stripe';
+  $('revenue-signature').value = '';
+};
 $('revenue-save').onclick = () => current && task(async () => {
   const id = current.id;
   const result = await api('/api/revenue/config', {site:id, checkout:$('revenue-checkout').value.trim(),
-    channel:$('revenue-channel').value, autoDrafts:$('revenue-auto').checked, signature:$('revenue-signature').value.trim()});
+    channel:$('revenue-channel').value, scope:$('revenue-project-scope').value, operator:$('revenue-operator').value.trim(),
+    stripeLink:$('revenue-stripe-link').value.trim(), autoDrafts:$('revenue-auto').checked, signature:$('revenue-signature').value.trim()});
   showRevenueConfig(result.configured);
   $('revenue-source').value = result.configured.source;
   await loadRevenue(id);
@@ -173,13 +193,25 @@ $('revenue-template').onclick = () => {
 };
 $('revenue-import').onclick = () => current && task(async () => {
   const file = $('revenue-file').files[0];
-  if (!file || file.size > 20000) throw Error('Choisissez un CSV de moins de 20 Ko.');
+  if (!file || file.size > 200000) throw Error('Choisissez un CSV de moins de 200 Ko.');
   const id = current.id;
-  const result = await api('/api/revenue/import', {site:id, entries:parseRevenueCsv(await file.text())});
+  const entries = parseRevenueCsv(await file.text());
+  let added = 0;
+  let offset = 0;
+  try {
+    for (; offset < entries.length; offset += 40) {
+      const result = await api('/api/revenue/import', {site:id, entries:entries.slice(offset, offset + 40)});
+      added += result.added;
+    }
+  } catch (error) {
+    $('revenue-source').value = 'csv';
+    await loadRevenue(id);
+    throw Error('Import arrêté au lot commençant à la ligne ' + (offset + 2) + '. ' + added + ' opération(s) ajoutée(s). ' + error.message);
+  }
   $('revenue-file').value = '';
   $('revenue-source').value = 'csv';
   await loadRevenue(id);
-  msg(result.added + ' opération(s) ajoutée(s) sur ' + result.submitted + '.');
+  msg(added + ' opération(s) ajoutée(s) sur ' + entries.length + '.');
 });
 $('revenue-draft').onclick = () => current && task(async () => {
   const id = current.id;
@@ -189,6 +221,6 @@ $('revenue-draft').onclick = () => current && task(async () => {
   if (result.state === 'draft') $('versions').scrollIntoView();
 });
 setInterval(() => {
-  if (!busy && current?.id === revenueSite && document.visibilityState === 'visible' && !$('detail').hidden) loadRevenue(revenueSite);
+  if (revenuePolling && !busy && current?.id === revenueSite && document.visibilityState === 'visible' && !$('detail').hidden) loadRevenue(revenueSite);
 }, 30000);
 `;

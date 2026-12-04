@@ -1,6 +1,6 @@
 import { audit, equal, MAX_BYTES, pack, revisionId, sha, slug, token } from './core.js';
 import { isDigest, isRole, nonBlank, qualify, reportFormat } from './studio-quality.js';
-import { growthHealth, growthTargets, readRevenue, revenueVersion } from './revenue.js';
+import { assertCheckoutProfile, growthHealth, growthTargets, readRevenue, revenueVersion } from './revenue.js';
 
 const versions = ['2025-11-25', '2025-06-18', '2025-03-26'];
 const day = 86400000;
@@ -100,7 +100,7 @@ async function getSite(db, opts) {
   const project = { site, latest: revisions[0]?.id ?? null, revisions };
   try {
     const revenue = await select(db, `SELECT site FROM revenue_settings WHERE site=?
-      UNION ALL SELECT site FROM revenue_entries WHERE site=? LIMIT 1`, site.id, site.id);
+      UNION ALL SELECT site FROM revenue_entries WHERE site=? AND channel IN ('csv','stripe') LIMIT 1`, site.id, site.id);
     if (revenue) project.revenue = await readRevenue(db, site.id);
   } catch {
     project.revenue = { available: false, reason: 'Agrégats indisponibles pour ce projet.' };
@@ -112,7 +112,7 @@ async function status(db) {
   let revenue;
   try {
     const [health, targets] = await Promise.all([growthHealth(db), growthTargets(db)]);
-    revenue = { available: true, maintenance: health.last, targets: targets.sites.map((site) => site.id) };
+    revenue = { available: true, maintenance: health.last, payments: health.payments, targets: targets.sites.map((site) => site.id) };
   } catch {
     revenue = { available: false };
   }
@@ -174,6 +174,8 @@ async function depositDraft(db, opts) {
   const base = (await latest(db, opts.site))?.id ?? null;
   assert(opts.base === 'new' ? !site : site && (opts.base === 'empty' ? !base : base === opts.base),
     'Le projet a changé. Relire le site et reprendre à partir de sa version la plus récente.', 409);
+  const checkout = await assertCheckoutProfile(db, opts.site, opts.files);
+  const paymentGuard = checkout ? ' AND EXISTS(SELECT 1 FROM revenue_settings WHERE site=? AND scope IS NOT NULL AND checkout=?)' : '';
 
   const at = Date.now();
   const statements = [];
@@ -184,8 +186,8 @@ async function depositDraft(db, opts) {
   statements.push(
     db.prepare(`INSERT INTO revisions(id,site,created,body,hash)
       SELECT ?,?,?,?,? WHERE EXISTS(SELECT 1 FROM sites WHERE id=?)
-        AND (SELECT id FROM revisions WHERE site=? ORDER BY created DESC,rowid DESC LIMIT 1) IS ?`)
-      .bind(id, opts.site, at, content.content, content.sha256, opts.site, opts.site, base),
+        AND (SELECT id FROM revisions WHERE site=? ORDER BY created DESC,rowid DESC LIMIT 1) IS ?${paymentGuard}`)
+      .bind(id, opts.site, at, content.content, content.sha256, opts.site, opts.site, base, ...(checkout ? [opts.site, checkout] : [])),
     db.prepare('INSERT INTO studio_draft_reviews(revision,report) VALUES(?,?)').bind(id, report),
     db.prepare('INSERT INTO events(site,kind,detail,created) VALUES(?,?,?,?)')
       .bind(opts.site, 'brouillon studio', id, at),
@@ -294,7 +296,7 @@ const tools = {
   studio_due_lessons: ['Identifier les fiches dont la vérification doit être renouvelée.',
     objects({}, []), read, dueLessons],
   studio_revenue: ['Lire les revenus agrégés du site demandé et les pistes d’amélioration, sans données client.',
-    objects({ site: string, source: { type: 'string', enum: ['helloasso', 'csv'] } }, ['site']),
+    objects({ site: string, source: { type: 'string', enum: ['stripe', 'csv'] } }, ['site']),
     read, (db, opts) => readRevenue(db, opts.site, opts.source)],
   studio_maintenance: ['Lire le résultat des derniers contrôles du moteur d’amélioration des sites.',
     objects({}, []), read, growthHealth],

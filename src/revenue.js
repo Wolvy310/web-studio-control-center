@@ -1,14 +1,15 @@
 import { audit, enc, pack, sha, slug, token } from './core.js';
 import { checkoutDestination, checkoutLinks } from './checkout.js';
 
-export const revenueVersion = '0.4.1';
+export const revenueVersion = '0.5.0';
 const day = 86400000;
-const sources = ['csv', 'helloasso'];
+const sources = ['csv', 'stripe'];
+const scopes = ['personal', 'business', 'association', 'client'];
 const kinds = ['payment', 'refund', 'fee', 'cost'];
 const problem = (message, status = 400) => Object.assign(new Error(message), { status });
 const select = (db, sql, ...args) => db.prepare(sql).bind(...args).first();
-const activeSettings = (db, site) => select(db, 'SELECT * FROM revenue_settings WHERE site=?', site);
-const incoming = (amount) => Number.isSafeInteger(amount) && amount > 0 && amount <= 1000000000;
+export const activeSettings = (db, site) => select(db, 'SELECT * FROM revenue_settings WHERE site=?', site);
+export const incoming = (amount) => Number.isSafeInteger(amount) && amount > 0 && amount <= 1000000000;
 const occurredAt = (value, at) => {
   if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2}))?$/.test(value)) return null;
   const parsed = Date.parse(value);
@@ -29,65 +30,88 @@ const hex = (array) => Array.from(array, (part) => part.toString(16).padStart(2,
 
 async function signatureVault(env) {
   if (!/^[a-f0-9]{64}$/.test(env.ADMIN_TOKEN ?? '')) throw problem('Clé du Control Center indisponible.', 503);
-  const key = await crypto.subtle.digest('SHA-256', enc.encode('wsc-helloasso-v1:' + env.ADMIN_TOKEN));
+  const key = await crypto.subtle.digest('SHA-256', enc.encode('wsc-stripe-v1:' + env.ADMIN_TOKEN));
   return crypto.subtle.importKey('raw', key, 'AES-GCM', false, ['encrypt', 'decrypt']);
 }
 
 function signatureContext(config, iv) {
-  return { name: 'AES-GCM', iv, additionalData: enc.encode(config.site + ':' + config.endpoint + ':' + config.checkout) };
+  return { name: 'AES-GCM', iv, additionalData: enc.encode(JSON.stringify([
+    config.site, config.scope, config.operator, config.endpoint, config.checkout, config.stripe_link,
+  ])) };
+}
+
+export async function stripeSecret(env, config) {
+  const [iv, encrypted] = config.sealed.split(':').map(bytes);
+  try { return await crypto.subtle.decrypt(signatureContext(config, iv), await signatureVault(env), encrypted); }
+  catch { throw problem('Clé de signature à enregistrer de nouveau dans le Control Center.', 503); }
 }
 
 export async function configureRevenue(env, input) {
   const db = env.DB;
   await findSite(db, input.site);
   if (!sources.includes(input.channel) || typeof input.autoDrafts !== 'boolean') throw problem('Source ou réglage invalide.');
+  const operator = typeof input.operator === 'string' ? input.operator.trim() : '';
+  if (!scopes.includes(input.scope) || !operator || operator.length > 100 || /[\u0000-\u001f]/.test(operator)) {
+    throw problem('Indiquez le contexte et l’exploitant propres à ce site.');
+  }
   const destination = checkoutDestination(input.checkout);
-  if (input.checkout !== '' && !destination) throw problem('Utilisez un lien public de campagne HelloAsso ou un lien de paiement Stripe pris en charge.');
-  if (input.autoDrafts && !destination) throw problem('Un lien de paiement est nécessaire pour préparer un brouillon automatique.');
+  if (input.checkout !== '' && !destination) throw problem('Ce lien ne correspond pas à un format de paiement pris en charge. La console peut recevoir un CSV sans lien de paiement.');
   const previous = await activeSettings(db, input.site);
   const checkout = destination?.url ?? null;
-  const canReuse = destination?.provider === 'helloasso' && previous?.checkout === checkout && previous?.sealed;
-  let endpoint = canReuse ? previous.endpoint : null;
-  let sealed = canReuse ? previous.sealed : null;
+  const stripeLink = input.channel === 'stripe' ? input.stripeLink : null;
+  if (input.channel === 'stripe' && (destination?.provider !== 'stripe' || typeof stripeLink !== 'string' || !/^plink_[a-zA-Z0-9]{6,120}$/.test(stripeLink))) {
+    throw problem('Indiquez l’URL Stripe et l’identifiant plink_ du même lien de paiement.');
+  }
+  const sameFeed = input.channel === 'stripe' && previous?.channel === 'stripe' && previous.checkout === checkout &&
+    previous.scope === input.scope && previous.operator === operator && previous.stripe_link === stripeLink;
+  const endpoint = input.channel === 'stripe' ? (sameFeed ? previous.endpoint : token().slice(0, 32)) : null;
+  let sealed = sameFeed ? previous.sealed : null;
   const signature = input.signature ?? '';
   if (signature !== '') {
-    if (destination?.provider !== 'helloasso' || typeof signature !== 'string' || !/^[\x21-\x7e]{16,512}$/.test(signature)) {
-      throw problem('Clé de signature HelloAsso invalide.');
+    if (input.channel !== 'stripe' || typeof signature !== 'string' || !/^whsec_[a-zA-Z0-9]{16,200}$/.test(signature)) {
+      throw problem('Clé de signature Stripe invalide.');
     }
-    endpoint ??= token().slice(0, 32);
     const iv = crypto.getRandomValues(new Uint8Array(12));
-    const config = { site: input.site, checkout, endpoint };
+    const config = { site: input.site, scope: input.scope, operator, checkout, endpoint, stripe_link: stripeLink };
     sealed = hex(iv) + ':' + hex(new Uint8Array(await crypto.subtle.encrypt(
       signatureContext(config, iv), await signatureVault(env), enc.encode(signature)
     )));
-  } else if (destination?.provider === 'helloasso') {
-    endpoint ??= previous?.checkout === checkout ? previous.endpoint || token().slice(0, 32) : token().slice(0, 32);
   }
-  if (input.channel === 'helloasso' && destination?.provider !== 'helloasso') throw problem('Un formulaire public HelloAsso est requis pour la collecte en direct.');
-  if (input.channel !== 'helloasso') {
-    endpoint = null;
-    sealed = null;
+  let saved;
+  try {
+    saved = await select(db, `INSERT INTO revenue_settings(site,scope,operator,checkout,channel,stripe_link,endpoint,sealed,auto_drafts)
+      VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(site) DO UPDATE SET scope=excluded.scope,operator=excluded.operator,
+        checkout=excluded.checkout, channel=excluded.channel, stripe_link=excluded.stripe_link,
+        endpoint=excluded.endpoint, sealed=excluded.sealed, auto_drafts=excluded.auto_drafts, checked=0, last_result=NULL
+      WHERE revenue_settings.scope IS NULL
+        OR (revenue_settings.scope=excluded.scope AND revenue_settings.operator=excluded.operator)
+        OR NOT EXISTS(SELECT 1 FROM revenue_entries WHERE site=excluded.site AND channel IN ('csv','stripe'))
+      RETURNING site`, input.site, input.scope, operator, checkout, input.channel, stripeLink, endpoint, sealed, +input.autoDrafts);
+  } catch (error) {
+    if (error.message.includes('UNIQUE constraint')) throw problem('Ce lien de paiement est déjà rattaché à un autre site.', 409);
+    throw error;
   }
-  await db.prepare(`INSERT INTO revenue_settings(site,checkout,channel,endpoint,sealed,auto_drafts) VALUES(?,?,?,?,?,?)
-    ON CONFLICT(site) DO UPDATE SET checkout=excluded.checkout, channel=excluded.channel,
-      endpoint=excluded.endpoint, sealed=excluded.sealed, auto_drafts=excluded.auto_drafts, checked=0, last_result=NULL`)
-    .bind(input.site, checkout, input.channel, endpoint, sealed, +input.autoDrafts).run();
+  if (!saved) throw problem('Ce site possède déjà un historique au nom de cet exploitant. Utilisez un dossier distinct pour un autre exploitant.', 409);
   return ownerRevenue(db, input.site);
 }
 
-function writeEntry(db, site, channel, item, at, webhook) {
+export function writeEntry(db, config, channel, item, at) {
   const insert = `INSERT INTO revenue_entries(site,channel,reference,occurred,received,kind,amount,recurring)
     SELECT ?,?,?,?,?,?,?,?`;
-  const guard = webhook ? ' WHERE EXISTS(SELECT 1 FROM revenue_settings WHERE site=? AND endpoint=? AND sealed IS ?)' : ' WHERE 1';
+  const binding = channel === 'stripe' ? ' AND channel=? AND endpoint=? AND sealed=?' : '';
+  const guard = ' WHERE EXISTS(SELECT 1 FROM revenue_settings WHERE site=? AND scope=? AND operator=?' + binding + ')';
   // An exact repeat is a no-op. An inconsistent repeat triggers a rollback of the entire batch.
   const conflict = ` ON CONFLICT(site,channel,reference) DO UPDATE SET amount=excluded.amount
-    WHERE occurred<>excluded.occurred OR kind<>excluded.kind OR amount<>excluded.amount OR recurring IS NOT excluded.recurring`;
-  return db.prepare(insert + guard + conflict).bind(site, channel, item.reference, item.occurred, at,
-    item.kind, item.amount, item.recurring, ...(webhook ? [site, webhook.endpoint, webhook.sealed] : []));
+    WHERE ${channel === 'csv' ? 'occurred<>excluded.occurred OR ' : ''}kind<>excluded.kind OR amount<>excluded.amount OR recurring IS NOT excluded.recurring`;
+  return db.prepare(insert + guard + conflict).bind(config.site, channel, item.reference, item.occurred, at,
+    item.kind, item.amount, item.recurring, config.site, config.scope, config.operator,
+    ...(channel === 'stripe' ? [channel, config.endpoint, config.sealed] : []));
 }
 
 export async function importRevenue(db, input, at = Date.now()) {
   await findSite(db, input.site);
+  const config = await activeSettings(db, input.site);
+  if (!config?.scope || !config.operator) throw problem('Déclarez d’abord l’exploitant de ce site dans les réglages des revenus.', 409);
   if (!Array.isArray(input.entries) || !input.entries.length || input.entries.length > 40) throw problem('Saisissez 1 à 40 opérations par lot.');
   const entries = [];
   for (const [index, item] of input.entries.entries()) {
@@ -99,7 +123,7 @@ export async function importRevenue(db, input, at = Date.now()) {
     entries.push({ ...item, reference: await sha(item.reference), occurred, recurring: item.recurring === null ? null : +item.recurring });
   }
   try {
-    const saved = await db.batch(entries.map((item) => writeEntry(db, input.site, 'csv', item, at)));
+    const saved = await db.batch(entries.map((item) => writeEntry(db, config, 'csv', item, at)));
     return { added: saved.reduce((sum, item) => sum + item.meta.changes, 0), submitted: entries.length };
   } catch (error) {
     if (error.message.includes('revenue entry conflict')) throw problem('Une référence existe avec un montant, une date ou une catégorie différents. Lot rejeté.', 409);
@@ -107,77 +131,14 @@ export async function importRevenue(db, input, at = Date.now()) {
   }
 }
 
-export function helloAssoEntries(notification, destination, at) {
-  if (notification?.eventType !== 'Payment') return [];
-  const payment = notification.data;
-  const order = payment?.order;
-  if (order?.organizationSlug !== destination.organization || order?.formSlug !== destination.form ||
-      String(order?.formType ?? '').toLowerCase() !== destination.type) return [];
-  if (!['Authorized', 'Refunding', 'Refunded'].includes(payment.state)) return [];
-  if (payment.amount === 0) return [];
-  const occurred = occurredAt(payment.date, at);
-  if (!Number.isSafeInteger(payment.id) || payment.id < 1 || !incoming(payment.amount) || occurred === null) {
-    throw problem('Notification de paiement incomplète.');
+export async function assertCheckoutProfile(db, site, files) {
+  const links = files.flatMap((page) => checkoutLinks(page.html));
+  if (!links.length) return null;
+  const config = await activeSettings(db, site);
+  if (!config?.scope || !config.operator || links.some((link) => link !== config.checkout)) {
+    throw problem('Le lien de paiement doit être enregistré pour l’exploitant de ce site dans le Control Center.', 409);
   }
-  const result = [{ reference: 'payment:' + payment.id, occurred, kind: 'payment', amount: payment.amount, recurring: null }];
-  const refunds = payment.refundOperations ?? [];
-  if (!Array.isArray(refunds) || refunds.length > 20) throw problem('Notification de remboursement invalide.');
-  for (const refund of refunds) {
-    if (typeof refund?.status !== 'string' || refund.status.toLowerCase() !== 'processed') continue;
-    const refundDate = occurredAt(refund.meta?.updatedAt, at);
-    if (!Number.isSafeInteger(refund.id) || refund.id < 1 || !incoming(refund.amount) || refundDate === null) {
-      throw problem('Date ou montant de remboursement invalide.');
-    }
-    result.push({ reference: 'refund:' + refund.id, occurred: refundDate, kind: 'refund', amount: refund.amount, recurring: null });
-  }
-  return result;
-}
-
-async function webhookBody(request) {
-  const input = request.body?.getReader();
-  if (!input) throw problem('Notification vide.');
-  const buffer = new Uint8Array(128000);
-  let length = 0;
-  try {
-    for (;;) {
-      const { value, done } = await input.read();
-      if (done) return buffer.subarray(0, length);
-      if (length + value.byteLength > buffer.byteLength) throw problem('Notification trop volumineuse.', 413);
-      buffer.set(value, length);
-      length += value.byteLength;
-    }
-  } finally {
-    await input.cancel().catch(() => undefined);
-  }
-}
-
-export async function receiveHelloAsso(request, env, endpoint, at = Date.now()) {
-  if (request.method !== 'POST') throw problem('Méthode interdite.', 405);
-  const config = await select(env.DB, 'SELECT * FROM revenue_settings WHERE endpoint=? AND channel=?', endpoint, 'helloasso');
-  if (!config) throw problem('Canal HelloAsso indisponible.', 404);
-  // HelloAsso supplies HMAC to partners. Associations use the documented production sender IP on direct Cloudflare ingress.
-  const signed = Boolean(config.sealed);
-  const signature = request.headers.get('x-ha-signature');
-  if (signed && !/^[0-9a-f]{64}$/i.test(signature ?? '')) throw problem('Signature invalide.', 401);
-  if (!signed && (!request.cf || request.headers.has('cf-worker') || request.headers.has('cf-ew-via') ||
-      request.headers.get('cf-connecting-ip') !== '51.138.206.200')) throw problem('Origine HelloAsso invalide.', 401);
-  const raw = await webhookBody(request);
-  if (signed) {
-    const [iv, encrypted] = config.sealed.split(':').map(bytes);
-    let secret;
-    try { secret = await crypto.subtle.decrypt(signatureContext(config, iv), await signatureVault(env), encrypted); }
-    catch { throw problem('Clé de signature HelloAsso à enregistrer de nouveau.', 503); }
-    const key = await crypto.subtle.importKey('raw', secret, { name: 'HMAC', hash: 'SHA-256' }, false, ['verify']);
-    if (!await crypto.subtle.verify('HMAC', key, bytes(signature), raw)) throw problem('Signature invalide.', 401);
-  }
-  let payload;
-  try { payload = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(raw)); }
-  catch { throw problem('Notification illisible.'); }
-  const entries = helloAssoEntries(payload, checkoutDestination(config.checkout), at);
-  if (entries.length) {
-    await env.DB.batch(entries.map((item) => writeEntry(env.DB, config.site, 'helloasso', item, at, config)));
-  }
-  return { ok: true };
+  return config.checkout;
 }
 
 async function period(db, site, channel, from, to) {
@@ -195,6 +156,7 @@ async function period(db, site, channel, from, to) {
 }
 
 async function assessCheckout(db, site, config) {
+  if (!config?.scope || !config.operator) return { state: 'context', reason: 'Déclarer le contexte et l’exploitant de ce site.' };
   if (!config?.checkout) return { state: 'setup', reason: 'Associer le lien de paiement de l’offre à ce site.' };
   if (!site.active) return { state: 'unpublished', reason: 'Préparer le parcours de paiement avec le plugin sur le prochain brouillon.' };
   const base = await select(db, `SELECT r.id,r.body,r.hash FROM revisions r JOIN reviews v ON v.revision=r.id
@@ -203,7 +165,11 @@ async function assessCheckout(db, site, config) {
     return { state: 'blocked', reason: 'Contrôler l’intégrité de la version publiée avant de préparer une modification.' };
   }
   const files = JSON.parse(base.body);
-  if (files.some((page) => checkoutLinks(page.html).includes(config.checkout))) {
+  const existingLinks = files.flatMap((page) => checkoutLinks(page.html));
+  if (existingLinks.some((link) => link !== config.checkout)) {
+    return { state: 'pending', reason: 'Le site contient un autre lien de paiement. Vérifier l’offre et remplacer ce lien dans un nouveau brouillon.' };
+  }
+  if (existingLinks.includes(config.checkout)) {
     return { state: 'present', reason: 'Le lien de paiement configuré est déjà présent sur le site en ligne.' };
   }
   const latest = await select(db, 'SELECT id FROM revisions WHERE site=? ORDER BY created DESC,rowid DESC LIMIT 1', site.id);
@@ -230,9 +196,8 @@ function revenueSignals(recent, previous) {
   return signals;
 }
 
-export async function readRevenue(db, id, channel, at = Date.now()) {
-  const site = await findSite(db, id);
-  const config = await activeSettings(db, id);
+async function revenueSnapshot(db, site, config, channel, at) {
+  const id = site.id;
   const source = channel ?? config?.channel ?? 'csv';
   if (!sources.includes(source)) throw problem('Source de revenus invalide.');
   const today = Math.floor(at / day) * day;
@@ -242,17 +207,29 @@ export async function readRevenue(db, id, channel, at = Date.now()) {
     select(db, 'SELECT max(received) AS lastReceipt FROM revenue_entries WHERE site=? AND channel=?', id, source),
   ]);
   const { files, ...proposal } = checkout;
-  return { site: id, source, checkout: config?.checkout ?? null, live, recent, previous, proposal,
-    signals: revenueSignals(recent, previous), lastReceipt: journal.lastReceipt,
-    coverage: 'Montants en EUR, par source. Le solde retranche les frais et coûts saisis. Il dépend des données reçues et ne couvre ni les litiges bancaires HelloAsso ni le rapprochement bancaire et fiscal. Les périodes ne prouvent pas l’effet d’une version.' };
+  const context = config?.scope ? { scope: config.scope, operator: config.operator } : null;
+  const coverage = source === 'stripe'
+    ? 'Paiements ponctuels en euros de ce lien et remboursements rattachés à des paiements déjà reçus. Abonnements, litiges, frais et versements bancaires demandent un rapprochement séparé.'
+    : 'Import en euros. Le solde retranche les frais et coûts renseignés. Les périodes se comparent à source et périmètre constants.';
+  return { site: id, source, context, provider: checkoutDestination(config?.checkout)?.provider ?? null,
+    checkout: context ? config.checkout : null, live, recent, previous, proposal,
+    signals: source === 'stripe' ? revenueSignals(recent, previous).filter((signal) => signal.kind !== 'recurrence') : revenueSignals(recent, previous),
+    lastReceipt: journal.lastReceipt, coverage };
+}
+
+export async function readRevenue(db, id, channel, at = Date.now()) {
+  const [site, config] = await Promise.all([findSite(db, id), activeSettings(db, id)]);
+  if (!config?.scope) return { available: false, site: site.id, reason: 'Exploitant du projet à confirmer.' };
+  return revenueSnapshot(db, site, config, channel, at);
 }
 
 export async function ownerRevenue(db, id, channel) {
-  const result = await readRevenue(db, id, channel);
-  const config = await activeSettings(db, id);
+  const [site, config] = await Promise.all([findSite(db, id), activeSettings(db, id)]);
+  const result = await revenueSnapshot(db, site, config, channel, Date.now());
   return { ...result, configured: {
     source: config?.channel ?? 'csv', checkout: config?.checkout ?? '', autoDrafts: config?.auto_drafts === 1,
-    endpoint: config?.endpoint ? '/hooks/helloasso/' + config.endpoint : null, signatureStored: !!config?.sealed,
+    scope: config?.scope ?? '', operator: config?.operator ?? '', stripeLink: config?.stripe_link ?? '',
+    endpoint: config?.endpoint ? '/hooks/stripe/' + config.endpoint : null, signatureStored: !!config?.sealed,
     lastCheck: config?.checked || null, lastResult: config?.last_result ?? null,
   } };
 }
@@ -263,8 +240,7 @@ export async function prepareRevenueDraft(db, input) {
   const proposal = await assessCheckout(db, site, config);
   if (proposal.state !== 'ready') return { state: proposal.state, reason: proposal.reason, id: proposal.draft ?? null };
   if (input.base && input.base !== proposal.base) throw problem('Version publiée modifiée. Relire les données avant de recommencer.', 409);
-  const label = checkoutDestination(config.checkout).provider === 'helloasso' ? 'Voir l’offre sur HelloAsso' : 'Consulter l’offre et le paiement';
-  const callToAction = '\n<section aria-label="Paiement"><p><a href="' + config.checkout + '" rel="noreferrer">' + label + '</a></p></section>\n';
+  const callToAction = '\n<section aria-label="Paiement"><p><a href="' + config.checkout + '" rel="noreferrer">Consulter l’offre et le paiement</a></p></section>\n';
   const page = proposal.files.find((file) => file.name === 'index.html');
   const closing = /<\/main\s*>/i.test(page.html) ? /<\/main\s*>/i : /<\/body\s*>/i;
   if (!closing.test(page.html)) return { state: 'blocked', reason: 'Impossible de placer le lien de façon fiable dans la page.' };
@@ -280,8 +256,9 @@ export async function prepareRevenueDraft(db, input) {
       db.prepare(`INSERT INTO revisions(id,site,created,body,hash) SELECT ?,?,?,?,?
         WHERE (SELECT active FROM sites WHERE id=? AND generation=?)=?
           AND (SELECT id FROM revisions WHERE site=? ORDER BY created DESC,rowid DESC LIMIT 1)=?
-          AND (SELECT checkout FROM revenue_settings WHERE site=?)=?`).bind(
-        id, site.id, now, body, await sha(body), site.id, site.generation, proposal.base, site.id, proposal.base, site.id, config.checkout),
+          AND EXISTS(SELECT 1 FROM revenue_settings WHERE site=? AND checkout=? AND scope=? AND operator=?)`).bind(
+        id, site.id, now, body, await sha(body), site.id, site.generation, proposal.base, site.id, proposal.base,
+        site.id, config.checkout, config.scope, config.operator),
       db.prepare('INSERT INTO revenue_improvements(id,site,base,draft,created) VALUES(?,?,?,?,?)')
         .bind(id, site.id, proposal.base, id, now),
       db.prepare('INSERT INTO events(site,kind,detail,created) VALUES(?,?,?,?)')
@@ -296,32 +273,40 @@ export async function prepareRevenueDraft(db, input) {
 }
 
 export async function growthHealth(db) {
-  return { version: revenueVersion, last: (await select(db, 'SELECT checked,version,outcome FROM studio_maintenance WHERE slot=1')) ?? null };
+  const [last, payments] = await Promise.all([
+    select(db, 'SELECT checked,version,outcome FROM studio_maintenance WHERE slot=1'),
+    select(db, `SELECT (SELECT count(*) FROM revenue_settings WHERE channel='stripe' AND sealed IS NOT NULL) AS stripeReady,
+      (SELECT count(*) FROM retired_payment_settings WHERE channel='helloasso') AS retiredLiveConfigurations,
+      (SELECT count(*) FROM revenue_entries WHERE channel='helloasso') AS archivedOperations`),
+  ]);
+  return { version: revenueVersion, last: last?.version === revenueVersion ? last : null,
+    payments: { defaultProvider: null, archivedConnector: 'disabled', ...payments } };
 }
 
 export async function growthTargets(db) {
   const { results } = await db.prepare(`SELECT s.id,s.active,g.channel AS source,g.checked
     FROM revenue_settings g JOIN sites s ON s.id=g.site
-    WHERE g.auto_drafts=1 AND s.active IS NOT NULL ORDER BY g.checked,s.id`).all();
+    WHERE g.auto_drafts=1 AND g.scope IS NOT NULL AND s.active IS NOT NULL ORDER BY g.checked,s.id`).all();
   return { sites: results };
 }
 
 export async function runGrowth(db, at = Date.now()) {
-  let last = (await growthHealth(db)).last;
+  let last = await select(db, 'SELECT checked,version,outcome FROM studio_maintenance WHERE slot=1');
   if (!last || last.version !== revenueVersion || at - last.checked >= day) {
     const html = '<html lang="fr"><title>Contrôle</title><meta name="description" content="Contrôle"><h1>Contrôle</h1>';
-    const url = 'https://www.helloasso.com/associations/exemple/adhesions/cotisation';
-    const valid = audit(pack([{ name: 'index.html', html: html + '<a href="' + url + '">Payer</a>' }])).ok;
+    const valid = ['https://buy.stripe.com/abc123', 'https://www.paypal.com/ncp/payment/TEST123', 'https://paymentlink.mollie.com/j2o9h']
+      .every((url) => audit(pack([{ name: 'index.html', html: html + '<a href="' + url + '">Payer</a>' }])).ok);
+    const retired = audit(pack([{ name: 'index.html', html: html + '<a href="https://www.helloasso.com/associations/exemple/adhesions/cotisation">Payer</a>' }])).ok;
     const invalid = audit(pack([{ name: 'index.html', html: html + '<a href="https://exemple.invalid">Payer</a>' }])).ok;
     const broken = audit(pack([{ name: 'index.html', html: html + '<a href="absente.html">Payer</a>' }])).ok;
-    last = { checked: at, outcome: valid && !invalid && !broken ? 'contrôles réussis' : 'contrôles en échec' };
+    last = { checked: at, outcome: valid && !retired && !invalid && !broken ? 'contrôles réussis' : 'contrôles en échec' };
     await db.prepare(`INSERT INTO studio_maintenance(slot,checked,version,outcome) VALUES(1,?,?,?)
       ON CONFLICT(slot) DO UPDATE SET checked=excluded.checked,version=excluded.version,outcome=excluded.outcome`)
       .bind(at, revenueVersion, last.outcome).run();
   }
   if (last.outcome !== 'contrôles réussis') return { state: 'blocked' };
   const config = await select(db, `SELECT g.site FROM revenue_settings g JOIN sites s ON s.id=g.site
-    WHERE g.auto_drafts=1 AND s.active IS NOT NULL AND g.checked<=? ORDER BY g.checked,g.site LIMIT 1`, at - day);
+    WHERE g.auto_drafts=1 AND g.scope IS NOT NULL AND s.active IS NOT NULL AND g.checked<=? ORDER BY g.checked,g.site LIMIT 1`, at - day);
   if (!config) return { state: 'idle' };
   let result;
   try { result = await prepareRevenueDraft(db, config); }

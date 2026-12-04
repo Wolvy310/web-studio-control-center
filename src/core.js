@@ -23,7 +23,7 @@ function rasterSource(mime, bytes) {
  if(mime==='jpeg')return head.startsWith('\xff\xd8\xff');
  return head.startsWith('RIFF')&&head.slice(8)==='WEBP';
 }
-export function audit(body){
+export function audit(body,{historical=false}={}){
  const pages=JSON.parse(body), names=new Set(pages.map(x=>x.name)), errors=[], warnings=[];
  for(const {name,html} of pages){
  const fail=x=>errors.push(`${name} : ${x}`);
@@ -36,8 +36,8 @@ export function audit(body){
  const media=html.replace(embeddedImage,(attribute,prefix,quote,mime,bytes)=>
   rasterSource(mime.toLowerCase(),bytes)?prefix:attribute);
  if(/\b(?:src|srcset|action|poster|ping)\s*=/i.test(media))fail('média externe ou attribut non pris en charge');
- const auditableLinks=html.replace(/(<a\b[^<>]*?\s)href\s*=\s*(["'])([^"'<>]*)\2/gi,
-  (match,prefix,quote,href)=>checkoutDestination(href)?prefix:match);
+ const auditableLinks=html.replace(/(<a(?=[\s/>])[^<>]*?\s)href\s*=\s*(["'])([^"'<>]*)\2/gi,
+  (match,prefix,quote,href)=>checkoutDestination(href,historical)?prefix:match);
  for(const m of auditableLinks.matchAll(/\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi)){
  const raw=m[1]??m[2]??m[3]; if(!/^(?:#[a-zA-Z0-9_-]+|[a-z0-9][a-z0-9_-]{0,60}\.html(?:#[a-zA-Z0-9_-]+)?)$/.test(raw)){fail('lien non pris en charge');continue;} const target=raw.split('#')[0];if(target&&!names.has(target))fail('lien interne introuvable : '+target);
  }

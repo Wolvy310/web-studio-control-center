@@ -163,6 +163,37 @@ test('Images statiques embarquées : PNG accepté, URL distante et type déguis�
   assert.equal(audit(page('data:image/svg+xml;base64,' + png)).ok, false);
 });
 
+test('Dépôt privé : seuls les liens enregistrés pour l’exploitant du projet sont admis', async () => {
+  const instance = database();
+  for (const migration of ['0004_revenue.sql', '0005_payment_context.sql']) {
+    instance.sqlite.exec(readFileSync(new URL('../migrations/' + migration, import.meta.url), 'utf8'));
+  }
+  const key = await keyFor(instance);
+  const checkout = 'https://www.paypal.com/ncp/payment/TEST123';
+  const files = [{ ...fixture[0], html: fixture[0].html.replace('</main>', `<noscript><a href="${checkout}">Payer</a></noscript></main>`) }];
+  const create = { title: 'Projet local', base: 'new', request_id: 'payment-project-1', site: 'test', files, review: await report(files) };
+  const withoutProfile = await call(instance, 'studio_deposit_draft', create, key);
+  assert.equal(withoutProfile.status, 409);
+  assert.equal(instance.sqlite.prepare('SELECT count(*) AS n FROM sites').get().n, 0);
+
+  for (const site of ['test', 'autre']) {
+    assert.equal((await request(instance, '/api/sites', { id: site, name: site }, instance.ADMIN_TOKEN)).status, 201);
+  }
+  const profile = { checkout, scope: 'client', operator: 'Société fictive', channel: 'csv', autoDrafts: false };
+  assert.equal((await request(instance, '/api/revenue/config', { site: 'test', ...profile }, instance.ADMIN_TOKEN)).status, 200);
+  const wrong = await call(instance, 'studio_deposit_draft', { ...create, base: 'empty', site: 'autre' }, key);
+  assert.equal(wrong.status, 409);
+  const saved = await call(instance, 'studio_deposit_draft', { ...create, base: 'empty' }, key);
+  assert.equal(saved.status, 'draft');
+  assert.equal((await call(instance, 'studio_revision', { site: 'test', revision: saved.id }, key)).sha256, saved.sha256);
+  assert.equal((await (await request(instance, '/api/revision?id=' + saved.id, undefined, instance.ADMIN_TOKEN)).json()).studioReview.candidate_sha256, saved.sha256);
+  const invitation = await (await request(instance, '/api/invite', { id: saved.id }, instance.ADMIN_TOKEN)).json();
+  const guest = await (await request(instance, '/api/review', undefined, invitation.token)).json();
+  assert.equal(Object.hasOwn(guest, 'studioReview'), false);
+  assert.equal((await request(instance, '/s/test/')).status, 404);
+  assert.equal(instance.sqlite.prepare('SELECT count(*) AS n FROM revisions').get().n, 1);
+});
+
 test('Connaissance : candidate persistée, cas négatif, qualification et expiration', async () => {
   const instance = database();
   const generated = await keyFor(instance);

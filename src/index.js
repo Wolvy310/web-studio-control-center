@@ -2,7 +2,8 @@ import {pack,audit,sha,token,equal,slug,revisionId,filename,MAX_BYTES,PUBLIC_CSP
 import {installationHealth,recordCron} from './installation.js';
 import {HTML,JS,CSS,ZIP} from './ui.js';
 import {administerStudioLink,studioMcp} from './studio-mcp.js';
-import {configureRevenue,growthHealth,importRevenue,ownerRevenue,prepareRevenueDraft,receiveHelloAsso,runGrowth} from './revenue.js';
+import {assertCheckoutProfile,configureRevenue,growthHealth,importRevenue,ownerRevenue,prepareRevenueDraft,runGrowth} from './revenue.js';
+import {receiveStripe} from './stripe-feed.js';
 import {revenueCss,revenueHtml,revenueJs} from './revenue-ui.js';
 const headers={'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer','X-Frame-Options':'DENY','Permissions-Policy':'camera=(), microphone=(), geolocation=()'};
 const json=(o,status=200)=>new Response(JSON.stringify(o),{status,headers:{...headers,'Content-Type':'application/json; charset=utf-8','X-Robots-Tag':'noindex, nofollow'}});
@@ -13,7 +14,7 @@ const key=r=>r.headers.get('Authorization')?.match(/^Bearer ([0-9a-f]{64})$/)?.[
 async function owner(req,env){if(!/^[a-f0-9]{64}$/.test(env.ADMIN_TOKEN||''))throw err('Installation à terminer : clé secrète absente ou invalide.',503);if(!await equal(key(req),env.ADMIN_TOKEN))throw err('Accès refusé.',401);}
 async function body(req,limit=MAX_BYTES+20000){if(!req.headers.get('content-type')?.startsWith('application/json'))throw err('JSON requis.',415);const reader=req.body?.getReader();if(!reader)throw err('Données manquantes.');const parts=[];let n=0;while(true){const {done,value}=await reader.read();if(done)break;n+=value.length;if(n>limit){await reader.cancel();throw err('Import trop volumineux.',413);}parts.push(value);}const buf=new Uint8Array(n);let i=0;for(const p of parts){buf.set(p,i);i+=p.length;}try{return JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(buf));}catch{throw err('Données invalides.');}}
 async function rev(db,id){if(!revisionId(id))throw err('Version invalide.');const r=await row(db,'SELECT * FROM revisions WHERE id=?',id);if(!r)throw err('Version introuvable.',404);return r;}
-async function checked(r){try{if(pack(JSON.parse(r.body))!==r.body||await sha(r.body)!==r.hash)return {ok:false,errors:['Empreinte invalide'],warnings:[]};return audit(r.body);}catch{return {ok:false,errors:['Contenu invalide'],warnings:[]};}}
+async function checked(r,historical=false){try{if(pack(JSON.parse(r.body))!==r.body||await sha(r.body)!==r.hash)return {ok:false,errors:['Empreinte invalide'],warnings:[]};return audit(r.body,{historical});}catch{return {ok:false,errors:['Contenu invalide'],warnings:[]};}}
 const event=(db,site,kind,detail)=>db.prepare('INSERT INTO events(site,kind,detail,created) VALUES(?,?,?,?)').bind(site,kind,detail,now());
 async function invite(req,db){const t=key(req);if(!t)throw err('Invitation invalide.',401);const i=await row(db,'SELECT * FROM invites WHERE token_hash=? AND expires>?',await sha(t),now());if(!i)throw err('Invitation expirée ou invalide.',401);return i;}
 async function api(req,env,path){const db=env.DB;const m=req.method;
@@ -45,7 +46,11 @@ async function api(req,env,path){const db=env.DB;const m=req.method;
  if(path==='/api/sites'&&m==='POST'){const b=await body(req);if(!slug(b.id)||typeof b.name!=='string'||!b.name.trim()||b.name.length>80)throw err('Nom ou identifiant invalide.');await run(db,'INSERT INTO sites(id,name) VALUES(?,?)',b.id,b.name.trim());return json({ok:true},201);}
  if(path==='/api/import'&&m==='POST'){const b=await body(req);if(!slug(b.site))throw err('Site invalide.');if(!await row(db,'SELECT id FROM sites WHERE id=?',b.site))throw err('Site introuvable.',404);let p;try{p=pack(b.files);}catch(e){throw err(e.message);}const id=token().slice(0,32),hash=await sha(p);await db.batch([db.prepare('INSERT INTO revisions(id,site,created,body,hash) VALUES(?,?,?,?,?)').bind(id,b.site,now(),p,hash),event(db,b.site,'import',id)]);return json({id,audit:audit(p)},201);}
  if(path==='/api/site'&&m==='GET'){const s=new URL(req.url).searchParams.get('id');if(!slug(s))throw err('Site invalide.');return json({autoRollback:(await row(db,'SELECT auto_rollback FROM maintenance_policy WHERE site=?',s))?.auto_rollback===1,site:await row(db,'SELECT * FROM sites WHERE id=?',s),revisions:await all(db,'SELECT r.id,r.created,r.hash,v.verdict,v.actor,v.note FROM revisions r LEFT JOIN reviews v ON v.revision=r.id WHERE r.site=? ORDER BY r.created DESC',s),events:await all(db,'SELECT kind,detail,created FROM events WHERE site=? ORDER BY id DESC LIMIT 30',s)});}
- if(path==='/api/revision'&&m==='GET'){const r=await rev(db,new URL(req.url).searchParams.get('id'));return json({id:r.id,site:r.site,hash:r.hash,files:JSON.parse(r.body),audit:await checked(r)});}
+ if(path==='/api/revision'&&m==='GET'){
+  const r=await rev(db,new URL(req.url).searchParams.get('id'));
+  const evidence=await row(db,'SELECT report FROM studio_draft_reviews WHERE revision=?',r.id).catch(()=>null);
+  return json({id:r.id,site:r.site,hash:r.hash,files:JSON.parse(r.body),audit:await checked(r),studioReview:evidence?JSON.parse(evidence.report):null});
+ }
  if(path==='/api/policy'&&m==='POST'){const b=await body(req);if(!slug(b.site)||typeof b.autoRollback!=='boolean'||b.confirm!==true)throw err('Confirmation et préférence requises.');if(!await row(db,'SELECT id FROM sites WHERE id=?',b.site))throw err('Site introuvable.',404);await run(db,'INSERT INTO maintenance_policy(site,auto_rollback) VALUES(?,?) ON CONFLICT(site) DO UPDATE SET auto_rollback=excluded.auto_rollback',b.site,b.autoRollback?1:0);return json({ok:true,autoRollback:b.autoRollback});}
  if(path==='/api/invite'&&m==='POST'){const b=await body(req),r=await rev(db,b.id),t=token();if(await row(db,'SELECT revision FROM reviews WHERE revision=?',r.id))throw err('Avis déjà enregistré.',409);await run(db,'INSERT INTO invites(revision,token_hash,expires) VALUES(?,?,?) ON CONFLICT(revision) DO UPDATE SET token_hash=excluded.token_hash,expires=excluded.expires',r.id,await sha(t),now()+7*86400000);return json({token:t,expiresDays:7});}
  if(path==='/api/owner-review'&&m==='POST'){const b=await body(req),r=await rev(db,b.id);if(b.confirm!==true||typeof b.note!=='string'||b.note.trim().length<5||b.note.length>1000)throw err('Avis motivé et confirmation requis.');if(!(await checked(r)).ok)throw err('Audit technique bloquant.',409);await run(db,`INSERT INTO reviews(revision,verdict,actor,note,created) VALUES(?,'approve','propriétaire',?,?)`,r.id,b.note,now());return json({ok:true});}
@@ -53,12 +58,19 @@ async function api(req,env,path){const db=env.DB;const m=req.method;
   const b=await body(req),r=await rev(db,b.id);
   if(b.confirm!==true||!Number.isSafeInteger(b.generation)||b.generation<0)throw err('Confirmation et génération requises.');
   if(!(await checked(r)).ok)throw err('Audit bloquant.',409);
+  const checkout=await assertCheckoutProfile(db,r.site,JSON.parse(r.body));
+  const paymentGuard=checkout?' AND EXISTS(SELECT 1 FROM revenue_settings WHERE site=? AND scope IS NOT NULL AND checkout=?)':'';
   const published=await row(db,`UPDATE sites
     SET active=?,generation=generation+1,health='à surveiller'
     WHERE id=? AND generation=? AND EXISTS(
       SELECT 1 FROM reviews WHERE revision=? AND verdict='approve'
-    ) RETURNING id`,r.id,r.site,b.generation,r.id);
-  if(!published)throw err('Avis favorable requis ou version de site obsolète.',409);
+    )${paymentGuard} RETURNING id`,r.id,r.site,b.generation,r.id,...(checkout?[r.site,checkout]:[]));
+  if(!published){
+    const state=await row(db,'SELECT generation FROM sites WHERE id=?',r.site);
+    if(state?.generation!==b.generation)throw err('La version du site a changé. Actualisez le dossier avant de publier.',409);
+    if(!await row(db,"SELECT revision FROM reviews WHERE revision=? AND verdict='approve'",r.id))throw err('Avis favorable requis pour cette version.',409);
+    throw err('Les réglages du site ont changé. Vérifiez le lien de paiement avant de republier.',409);
+  }
   return json({ok:true,url:'/s/'+published.id+'/'});
  }
  if(path==='/api/unpublish'&&m==='POST'){
@@ -79,14 +91,14 @@ async function api(req,env,path){const db=env.DB;const m=req.method;
  if(path==='/api/backup'&&m==='GET'){const [sites,revisions,reviews,events]=await db.batch(['SELECT * FROM sites','SELECT * FROM revisions','SELECT * FROM reviews','SELECT * FROM events'].map(q=>db.prepare(q)));return json({format:'wsc-backup-1',sites:sites.results,revisions:revisions.results,reviews:reviews.results,events:events.results});}
  throw err('Fonction inconnue.',404);
 }
-export async function monitor(env){const db=env.DB;const s=await row(db,'SELECT * FROM sites WHERE active IS NOT NULL ORDER BY checked,id LIMIT 1');if(!s)return {checked:false};const r=await row(db,'SELECT * FROM revisions WHERE id=?',s.active);const verdict=!!r&&r.site===s.id&&!!await row(db,"SELECT revision FROM reviews WHERE revision=? AND verdict='approve'",s.active)&&(await checked(r)).ok;
+export async function monitor(env){const db=env.DB;const s=await row(db,'SELECT * FROM sites WHERE active IS NOT NULL ORDER BY checked,id LIMIT 1');if(!s)return {checked:false};const r=await row(db,'SELECT * FROM revisions WHERE id=?',s.active);const verdict=!!r&&r.site===s.id&&!!await row(db,"SELECT revision FROM reviews WHERE revision=? AND verdict='approve'",s.active)&&(await checked(r,true)).ok;
  // A previously activated, approved revision only; never promote an unpublished draft.
  let fallback=null;
  if(!verdict&&(await row(db,'SELECT auto_rollback FROM maintenance_policy WHERE site=?',s.id))?.auto_rollback===1){
  const history=await all(db,"SELECT kind,detail FROM events WHERE site=? AND kind IN ('activation','retrait') ORDER BY id DESC LIMIT 2",s.id);
  const currentId=history[0]?.detail.slice(0,32),previousId=history[1]?.detail.slice(0,32);
  if(history[0]?.kind==='activation'&&currentId===s.active&&history[1]?.kind==='activation'&&revisionId(previousId)&&previousId!==s.active){
- const previous=await row(db,"SELECT r.* FROM revisions r JOIN reviews v ON v.revision=r.id AND v.verdict='approve' WHERE r.id=? AND r.site=?",previousId,s.id);if(previous&&(await checked(previous)).ok)fallback=previous.id;
+ const previous=await row(db,"SELECT r.* FROM revisions r JOIN reviews v ON v.revision=r.id AND v.verdict='approve' WHERE r.id=? AND r.site=?",previousId,s.id);if(previous&&(await checked(previous,true)).ok)fallback=previous.id;
  }}
  const update=await row(db,`UPDATE sites SET checked=?,health=?,active=?,generation=generation+? WHERE id=? AND generation=? AND active=? AND (? IS NULL OR EXISTS(SELECT 1 FROM maintenance_policy WHERE site=? AND auto_rollback=1)) RETURNING id`,now(),verdict?'intégrité vérifiée':fallback?'version précédente restaurée : intégrité vérifiée':'retiré : intégrité non valide',verdict?s.active:fallback,verdict?0:1,s.id,s.generation,s.active,fallback,s.id);
  const applied=Boolean(update);
@@ -94,8 +106,9 @@ export async function monitor(env){const db=env.DB;const s=await row(db,'SELECT 
 }
 export async function runScheduled(env){const at=now();try{const health=await installationHealth(env.DB);if(!health.ready)throw Error('Schéma incomplet');const result=await monitor(env);await recordCron(env.DB,at,result.checked?result.action:'aucun site publié');return result;}catch(e){try{await recordCron(env.DB,at,'échec technique — aucun résultat de surveillance confirmé');}catch{}throw e;}}
 export default {async fetch(req,env,ctx){const u=new URL(req.url),p=u.pathname;try{
- const hook=p.match(/^\/hooks\/helloasso\/([a-f0-9]{32})$/);
- if(hook)return json(await receiveHelloAsso(req,env,hook[1]));
+ if(p.startsWith('/hooks/helloasso/'))return json({error:'Canal de paiement retiré.'},410);
+ const hook=p.match(/^\/hooks\/stripe\/([a-f0-9]{32})$/);
+ if(hook)return json(await receiveStripe(req,env,hook[1]));
  if(p==='/studio-mcp'||p.startsWith('/studio/oauth/')||p==='/.well-known/oauth-authorization-server'||
     p==='/.well-known/oauth-protected-resource'||p==='/.well-known/oauth-protected-resource/studio-mcp'){
   const {studioOAuth}=await import('./studio-oauth.js');return await studioOAuth(req,env,ctx);
@@ -105,7 +118,7 @@ export default {async fetch(req,env,ctx){const u=new URL(req.url),p=u.pathname;t
  if(req.method!=='GET')return json({error:'Méthode interdite.'},405);
  if(p==='/'||p==='/review')return text(HTML.replace('<!-- revenue-panel -->',revenueHtml),'text/html; charset=utf-8',200,{'X-Robots-Tag':'noindex, nofollow','Content-Security-Policy':"default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-src blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"});
  if(p==='/zip.js')return text(ZIP,'text/javascript; charset=utf-8');if(p==='/app.js')return text(JS+revenueJs,'text/javascript; charset=utf-8');if(p==='/app.css')return text(CSS+revenueCss,'text/css; charset=utf-8');
- const match=p.match(/^\/s\/([a-z0-9][a-z0-9-]{0,39})\/(.*)$/);if(match){const file=match[2]||'index.html';if(!filename(file))throw err('Page introuvable.',404);const r=await row(env.DB,'SELECT r.* FROM sites s JOIN revisions r ON r.id=s.active AND r.site=s.id JOIN reviews v ON v.revision=r.id AND v.verdict=\'approve\' WHERE s.id=?',match[1]);if(!r||!(await checked(r)).ok)throw err('Site indisponible.',404);const f=JSON.parse(r.body).find(x=>x.name===file);if(!f)throw err('Page introuvable.',404);return text(f.html,'text/html; charset=utf-8',200,{'Content-Security-Policy':PUBLIC_CSP});}
+ const match=p.match(/^\/s\/([a-z0-9][a-z0-9-]{0,39})\/(.*)$/);if(match){const file=match[2]||'index.html';if(!filename(file))throw err('Page introuvable.',404);const r=await row(env.DB,'SELECT r.* FROM sites s JOIN revisions r ON r.id=s.active AND r.site=s.id JOIN reviews v ON v.revision=r.id AND v.verdict=\'approve\' WHERE s.id=?',match[1]);if(!r||!(await checked(r,true)).ok)throw err('Site indisponible.',404);const f=JSON.parse(r.body).find(x=>x.name===file);if(!f)throw err('Page introuvable.',404);return text(f.html,'text/html; charset=utf-8',200,{'Content-Security-Policy':PUBLIC_CSP});}
  return json({error:'Page introuvable.'},404);
  }catch(e){return json({error:e.status?e.message:'Opération impossible : vérifier les quotas, doublons et configuration.'},e.status||409);}},
  async scheduled(_event,env,ctx){ctx.waitUntil(Promise.all([runScheduled(env),runGrowth(env.DB)]));}};
