@@ -1,5 +1,6 @@
 import { audit, equal, MAX_BYTES, pack, revisionId, sha, slug, token } from './core.js';
 import { isDigest, isRole, nonBlank, qualify, reportFormat } from './studio-quality.js';
+import { growthHealth, growthTargets, readRevenue, revenueVersion } from './revenue.js';
 
 const versions = ['2025-11-25', '2025-06-18', '2025-03-26'];
 const day = 86400000;
@@ -85,6 +86,7 @@ async function requestPayload(request) {
 
 const latest = (db, site) => select(db,
   'SELECT id FROM revisions WHERE site = ? ORDER BY created DESC, rowid DESC LIMIT 1', site);
+const projectUrl = (site) => '/?site=' + encodeURIComponent(site);
 
 async function getSite(db, opts) {
   assert(slug(opts.site), 'Identifiant de site invalide.');
@@ -146,7 +148,7 @@ async function depositDraft(db, opts) {
   if (existing) {
     assert(existing.hash === content.sha256 && existing.report === report,
       'Identifiant de demande déjà utilisé pour un autre contenu ou dossier.', 409);
-    return { id, sha256: content.sha256, status: 'draft', reused: true, url: '/' };
+    return { id, sha256: content.sha256, status: 'draft', reused: true, url: projectUrl(opts.site) };
   }
 
   const site = await select(db, 'SELECT id FROM sites WHERE id = ?', opts.site);
@@ -175,11 +177,11 @@ async function depositDraft(db, opts) {
     const saved = await select(db, `SELECT r.hash, q.report FROM revisions r JOIN studio_draft_reviews q
       ON q.revision=r.id WHERE r.id=? AND r.site=?`, id, opts.site);
     if (saved?.hash === content.sha256 && saved.report === report) {
-      return { id, sha256: content.sha256, status: 'draft', reused: true, url: '/' };
+      return { id, sha256: content.sha256, status: 'draft', reused: true, url: projectUrl(opts.site) };
     }
     throw problem('Projet modifié ou quota atteint. Relire les versions avant de réessayer.', 409);
   }
-  return { id, sha256: content.sha256, status: 'draft', reused: false, url: '/' };
+  return { id, sha256: content.sha256, status: 'draft', reused: false, url: projectUrl(opts.site) };
 }
 
 function sourceRecord(value, at) {
@@ -252,7 +254,7 @@ const write = { readOnlyHint: false, destructiveHint: false, idempotentHint: tru
 
 const tools = {
   studio_status: ['Confirmer la liaison privée et les limites du Control Center.',
-    objects({}, []), read, async () => ({ connected: true, staticOnly: true, publication: 'owner', reportFormat })],
+    objects({}, []), read, async () => ({ connected: true, staticOnly: true, publication: 'owner', reportFormat, version: revenueVersion })],
   studio_project: ['Lire les versions du site demandé et identifier la version de départ.',
     objects({ site: string }, ['site']), read, getSite],
   studio_revision: ['Relire les fichiers, contrôles et preuves d’une version du site demandé.',
@@ -272,6 +274,13 @@ const tools = {
     ['role','title','insight','applies_to','limit','sources']), write, recordLesson],
   studio_due_lessons: ['Identifier les fiches dont la vérification doit être renouvelée.',
     objects({}, []), read, dueLessons],
+  studio_revenue: ['Lire les revenus agrégés du site demandé et les pistes d’amélioration, sans données client.',
+    objects({ site: string, source: { type: 'string', enum: ['helloasso', 'csv'] } }, ['site']),
+    read, (db, opts) => readRevenue(db, opts.site, opts.source)],
+  studio_maintenance: ['Lire le résultat des derniers contrôles du moteur d’amélioration des sites.',
+    objects({}, []), read, growthHealth],
+  studio_growth_targets: ['Lister les sites publiés dont le propriétaire a autorisé les brouillons automatiques.',
+    objects({}, []), read, growthTargets],
 };
 
 const listing = Object.entries(tools).map(([name,[description,inputSchema,annotations]]) =>
@@ -305,7 +314,7 @@ export async function studioMcp(request, env, oauthCredential) {
   if (message.method === 'initialize') {
     const requested = message.params?.protocolVersion;
     return reply({ protocolVersion: versions.includes(requested) ? requested : versions[0],
-      capabilities: { tools: {} }, serverInfo: { name: 'web-studio-control-center', version: '0.3.3' } });
+      capabilities: { tools: {} }, serverInfo: { name: 'web-studio-control-center', version: revenueVersion } });
   }
   if (message.method === 'ping') return reply({});
   if (message.method === 'tools/list') return reply({ tools: listing });

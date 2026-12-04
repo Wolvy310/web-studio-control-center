@@ -1,3 +1,5 @@
+import { checkoutDestination } from './checkout.js';
+
 export const MAX_BYTES=200000, MAX_PAGES=8;
 export const enc=new TextEncoder();
 export const slug=x=>typeof x==='string' && /^[a-z0-9][a-z0-9-]{0,39}$/.test(x);
@@ -34,7 +36,9 @@ export function audit(body){
  const media=html.replace(embeddedImage,(attribute,prefix,quote,mime,bytes)=>
   rasterSource(mime.toLowerCase(),bytes)?prefix:attribute);
  if(/\b(?:src|srcset|action|poster|ping)\s*=/i.test(media))fail('média externe ou attribut non pris en charge');
- for(const m of html.matchAll(/\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi)){
+ const auditableLinks=html.replace(/(<a\b[^<>]*?\s)href\s*=\s*(["'])([^"'<>]*)\2/gi,
+  (match,prefix,quote,href)=>checkoutDestination(href)?prefix:match);
+ for(const m of auditableLinks.matchAll(/\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi)){
  const raw=m[1]??m[2]??m[3]; if(!/^(?:#[a-zA-Z0-9_-]+|[a-z0-9][a-z0-9_-]{0,60}\.html(?:#[a-zA-Z0-9_-]+)?)$/.test(raw)){fail('lien non pris en charge');continue;} const target=raw.split('#')[0];if(target&&!names.has(target))fail('lien interne introuvable : '+target);
  }
  if(/noindex/i.test(html))warnings.push(`${name} : indexation interdite par le document source`);
@@ -42,3 +46,4 @@ export function audit(body){
  return {ok:errors.length===0,errors,warnings,scope:'Contrôles structurels limités ; aucune certification juridique, visuelle ou de sécurité.'};
 }
 export const PUBLIC_CSP="sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+

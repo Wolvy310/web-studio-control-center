@@ -2,6 +2,8 @@ import {pack,audit,sha,token,equal,slug,revisionId,filename,MAX_BYTES,PUBLIC_CSP
 import {installationHealth,recordCron} from './installation.js';
 import {HTML,JS,CSS,ZIP} from './ui.js';
 import {administerStudioLink,studioMcp} from './studio-mcp.js';
+import {configureRevenue,growthHealth,importRevenue,ownerRevenue,prepareRevenueDraft,receiveHelloAsso,runGrowth} from './revenue.js';
+import {revenueCss,revenueHtml,revenueJs} from './revenue-ui.js';
 const headers={'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer','X-Frame-Options':'DENY','Permissions-Policy':'camera=(), microphone=(), geolocation=()'};
 const json=(o,status=200)=>new Response(JSON.stringify(o),{status,headers:{...headers,'Content-Type':'application/json; charset=utf-8','X-Robots-Tag':'noindex, nofollow'}});
 const text=(o,type,status=200,extra={})=>new Response(o,{status,headers:{...headers,'Content-Type':type,...extra}});
@@ -26,6 +28,14 @@ async function api(req,env,path){const db=env.DB;const m=req.method;
  if(path==='/api/setup'&&m==='POST'){const b=await body(req);if(b.confirm!==true)throw err('Confirmation requise.');const health=await installationHealth(db);if(!health.ready)throw err('Installation incomplète : terminer le déploiement Cloudflare et ses migrations.',503);return json({ok:true,health});}
  if(path==='/api/health'&&m==='GET')return json(await installationHealth(db));
  if(m==='POST'&&!(await installationHealth(db)).ready)throw err('Installation incomplète : terminer le déploiement Cloudflare et ses migrations.',503);
+ if(path==='/api/revenue'&&m==='GET'){
+  const query=new URL(req.url).searchParams;
+  return json(await ownerRevenue(db,query.get('site'),query.get('source')));
+ }
+ if(path==='/api/revenue/maintenance'&&m==='GET')return json(await growthHealth(db));
+ if(path==='/api/revenue/config'&&m==='POST')return json(await configureRevenue(env,await body(req,4000)));
+ if(path==='/api/revenue/import'&&m==='POST')return json(await importRevenue(db,await body(req,20000)),201);
+ if(path==='/api/revenue/draft'&&m==='POST')return json(await prepareRevenueDraft(db,await body(req,4000)));
  if(path==='/api/studio-link'&&(m==='GET'||m==='POST')){
   const b=m==='POST'?await body(req,4000):null;
   try{return json(await administerStudioLink(req,db,b),200);}
@@ -84,6 +94,8 @@ export async function monitor(env){const db=env.DB;const s=await row(db,'SELECT 
 }
 export async function runScheduled(env){const at=now();try{const health=await installationHealth(env.DB);if(!health.ready)throw Error('Schéma incomplet');const result=await monitor(env);await recordCron(env.DB,at,result.checked?result.action:'aucun site publié');return result;}catch(e){try{await recordCron(env.DB,at,'échec technique — aucun résultat de surveillance confirmé');}catch{}throw e;}}
 export default {async fetch(req,env,ctx){const u=new URL(req.url),p=u.pathname;try{
+ const hook=p.match(/^\/hooks\/helloasso\/([a-f0-9]{32})$/);
+ if(hook)return json(await receiveHelloAsso(req,env,hook[1]));
  if(p==='/studio-mcp'||p.startsWith('/studio/oauth/')||p==='/.well-known/oauth-authorization-server'||
     p==='/.well-known/oauth-protected-resource'||p==='/.well-known/oauth-protected-resource/studio-mcp'){
   const {studioOAuth}=await import('./studio-oauth.js');return await studioOAuth(req,env,ctx);
@@ -91,8 +103,9 @@ export default {async fetch(req,env,ctx){const u=new URL(req.url),p=u.pathname;t
  if(p==='/mcp')return await studioMcp(req,env);
  if(p.startsWith('/api/'))return await api(req,env,p);
  if(req.method!=='GET')return json({error:'Méthode interdite.'},405);
- if(p==='/'||p==='/review')return text(HTML,'text/html; charset=utf-8',200,{'X-Robots-Tag':'noindex, nofollow','Content-Security-Policy':"default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-src blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"});
- if(p==='/zip.js')return text(ZIP,'text/javascript; charset=utf-8');if(p==='/app.js')return text(JS,'text/javascript; charset=utf-8');if(p==='/app.css')return text(CSS,'text/css; charset=utf-8');
+ if(p==='/'||p==='/review')return text(HTML.replace('<!-- revenue-panel -->',revenueHtml),'text/html; charset=utf-8',200,{'X-Robots-Tag':'noindex, nofollow','Content-Security-Policy':"default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-src blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"});
+ if(p==='/zip.js')return text(ZIP,'text/javascript; charset=utf-8');if(p==='/app.js')return text(JS+revenueJs,'text/javascript; charset=utf-8');if(p==='/app.css')return text(CSS+revenueCss,'text/css; charset=utf-8');
  const match=p.match(/^\/s\/([a-z0-9][a-z0-9-]{0,39})\/(.*)$/);if(match){const file=match[2]||'index.html';if(!filename(file))throw err('Page introuvable.',404);const r=await row(env.DB,'SELECT r.* FROM sites s JOIN revisions r ON r.id=s.active AND r.site=s.id JOIN reviews v ON v.revision=r.id AND v.verdict=\'approve\' WHERE s.id=?',match[1]);if(!r||!(await checked(r)).ok)throw err('Site indisponible.',404);const f=JSON.parse(r.body).find(x=>x.name===file);if(!f)throw err('Page introuvable.',404);return text(f.html,'text/html; charset=utf-8',200,{'Content-Security-Policy':PUBLIC_CSP});}
  return json({error:'Page introuvable.'},404);
- }catch(e){return json({error:e.status?e.message:'Opération impossible : vérifier les quotas, doublons et configuration.'},e.status||409);}},async scheduled(_event,env,ctx){ctx.waitUntil(runScheduled(env));}};
+ }catch(e){return json({error:e.status?e.message:'Opération impossible : vérifier les quotas, doublons et configuration.'},e.status||409);}},
+ async scheduled(_event,env,ctx){ctx.waitUntil(Promise.all([runScheduled(env),runGrowth(env.DB)]));}};
