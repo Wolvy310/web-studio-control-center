@@ -1,7 +1,7 @@
 import { audit, enc, pack, sha, slug, token } from './core.js';
 import { checkoutDestination, checkoutLinks } from './checkout.js';
 
-export const revenueVersion = '0.5.0';
+export const revenueVersion = '0.6.0';
 const day = 86400000;
 const sources = ['csv', 'stripe'];
 const scopes = ['personal', 'business', 'association', 'client'];
@@ -153,6 +153,24 @@ async function period(db, site, channel, from, to) {
     max(received) AS lastReceipt FROM revenue_entries WHERE site=? AND channel=? AND occurred>=? AND occurred<?`,
     site, channel, from, to);
   return { from, to, ...data, net: data.gross - data.refunds, balance: data.gross - data.refunds - data.fees - data.costs };
+}
+
+export async function hubRevenue(db, site, channel, from, to, at = Date.now()) {
+  const config = await activeSettings(db, site);
+  const source = channel ?? config?.channel ?? 'csv';
+  if (!sources.includes(source)) throw problem('Source de revenus invalide.');
+  const [current, previous, today] = await Promise.all([
+    period(db, site, source, from, to),
+    period(db, site, source, from - (to - from), from),
+    period(db, site, source, to, Math.max(at, to) + 1),
+  ]);
+  const totals = ({ entries, payments, refunds, gross, fees, costs, net, balance }) =>
+    ({ entries, payments, refunds, gross, fees, costs, net, balance });
+  const configured = Boolean(config?.scope && config?.operator);
+  const coverage = source === 'stripe'
+    ? 'Paiements ponctuels attribués et remboursements reçus. Frais, coûts et versements à rapprocher.'
+    : 'Relevés importés en euros. Le solde couvre les frais et les coûts saisis.';
+  return { source, configured, coverage, ...totals(current), previous: totals(previous), today: totals(today) };
 }
 
 async function assessCheckout(db, site, config) {

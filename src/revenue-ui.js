@@ -184,6 +184,7 @@ $('revenue-save').onclick = () => current && task(async () => {
   showRevenueConfig(result.configured);
   $('revenue-source').value = result.configured.source;
   await loadRevenue(id);
+  if (current?.id === id) await Promise.all([loadHub(id), loadHubPortfolio()]);
   msg('Réglages de revenus enregistrés.');
 });
 $('revenue-template').onclick = () => {
@@ -206,11 +207,13 @@ $('revenue-import').onclick = () => current && task(async () => {
   } catch (error) {
     $('revenue-source').value = 'csv';
     await loadRevenue(id);
+    if (current?.id === id) await Promise.all([loadHub(id), loadHubPortfolio()]);
     throw Error('Import arrêté au lot commençant à la ligne ' + (offset + 2) + '. ' + added + ' opération(s) ajoutée(s). ' + error.message);
   }
   $('revenue-file').value = '';
   $('revenue-source').value = 'csv';
   await loadRevenue(id);
+  if (current?.id === id) await Promise.all([loadHub(id), loadHubPortfolio()]);
   msg(added + ' opération(s) ajoutée(s) sur ' + entries.length + '.');
 });
 $('revenue-draft').onclick = () => current && task(async () => {

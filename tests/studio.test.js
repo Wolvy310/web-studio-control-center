@@ -66,7 +66,9 @@ test('MCP : négociation, inventaire public générique et appels privés', asyn
   const initialized = await rpc(instance, 'initialize', { protocolVersion: '2025-03-26' });
   assert.equal((await initialized.json()).result.protocolVersion, '2025-03-26');
   const available = (await (await rpc(instance, 'tools/list')).json()).result.tools;
-  assert.equal(available.length, 11);
+  assert.equal(available.length, 13);
+  assert.ok(available.find(tool => tool.name === 'studio_hub')?.annotations.readOnlyHint);
+  assert.equal(available.find(tool => tool.name === 'studio_record_audit')?.annotations.readOnlyHint, false);
   assert.ok(available.find(tool => tool.name === 'studio_revenue')?.annotations.readOnlyHint);
   assert.ok(available.find(tool => tool.name === 'studio_maintenance')?.annotations.readOnlyHint);
   assert.ok(available.every(tool => !/publish|approve|delete|backup/.test(tool.name)));

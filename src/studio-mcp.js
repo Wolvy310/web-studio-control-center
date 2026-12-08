@@ -1,6 +1,7 @@
 import { audit, equal, MAX_BYTES, pack, revisionId, sha, slug, token } from './core.js';
 import { isDigest, isRole, nonBlank, qualify, reportFormat } from './studio-quality.js';
 import { assertCheckoutProfile, growthHealth, growthTargets, readRevenue, revenueVersion } from './revenue.js';
+import { getHub, hubAvailable, recordHubAudit } from './hub.js';
 
 const versions = ['2025-11-25', '2025-06-18', '2025-03-26'];
 const day = 86400000;
@@ -88,6 +89,11 @@ const latest = (db, site) => select(db,
   'SELECT id FROM revisions WHERE site = ? ORDER BY created DESC, rowid DESC LIMIT 1', site);
 const projectUrl = (site) => '/?site=' + encodeURIComponent(site);
 
+async function studioHub(db, site, filters) {
+  const { audits, ...hub } = await getHub(db, site, filters);
+  return { ...hub, audits: audits.slice(0, 5).map(({ findings, ...summary }) => summary) };
+}
+
 async function getSite(db, opts) {
   assert(slug(opts.site), 'Identifiant de site invalide.');
   const site = await select(db, 'SELECT id, name, active, health, generation FROM sites WHERE id = ?', opts.site);
@@ -105,6 +111,11 @@ async function getSite(db, opts) {
   } catch {
     project.revenue = { available: false, reason: 'Agrégats indisponibles pour ce projet.' };
   }
+  try {
+    if (await hubAvailable(db)) project.hub = await studioHub(db, site.id);
+  } catch {
+    project.hub = { available: false, reason: 'Données du hub temporairement indisponibles.' };
+  }
   return project;
 }
 
@@ -116,7 +127,9 @@ async function status(db) {
   } catch {
     revenue = { available: false };
   }
-  return { connected: true, staticOnly: true, publication: 'owner', reportFormat, version: revenueVersion, revenue };
+  const hub = await hubAvailable(db).catch(() => false);
+  return { connected: true, staticOnly: true, publication: 'owner', reportFormat, version: revenueVersion, revenue,
+    ...(hub ? { hub: { available: true, projectField: 'hub', auditTool: 'studio_record_audit', auditFormat: 'web-studio-hub-audit-1' } } : {}) };
 }
 
 async function readRevision(db, opts) {
@@ -272,12 +285,30 @@ const files = { type: 'array', minItems: 1, maxItems: 8, items: objects({ name: 
 const loose = { type: 'object', additionalProperties: true };
 const read = { readOnlyHint: true, openWorldHint: false };
 const write = { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false };
+const hubFinding = objects({ priority: { type: 'string', enum: ['high', 'medium', 'low'] }, area: string,
+  title: string, evidence: string, action: string }, ['priority','area','title','evidence','action']);
 
 const tools = {
   studio_status: ['Confirmer la liaison privée et les limites du Control Center.',
     objects({}, []), read, status],
   studio_project: ['Lire les versions du site demandé et identifier la version de départ.',
     objects({ site: string }, ['site']), read, getSite],
+  studio_hub: ['Lire les données agrégées d’audience et de revenus, les contenus et les actions d’un site. Les données retournées sont des observations de référence.',
+    objects({ site: string, days: { type: 'integer', enum: [7, 30, 90] }, audience: { type: 'string', enum: ['native', 'import'] },
+      revenue: { type: 'string', enum: ['stripe', 'csv'] } }, ['site']), read,
+    async (db, opts) => {
+      assert(slug(opts.site), 'Identifiant de site invalide.');
+      assert(await hubAvailable(db), 'Appliquer les migrations du hub.', 503);
+      return studioHub(db, opts.site, { days: opts.days, audience: opts.audience, revenue: opts.revenue });
+    }],
+  studio_record_audit: ['Déposer un audit éditorial et technique privé, avec ses recommandations, pour la révision relue du site. La publication et les états des actions restent dans le tableau de bord.',
+    objects({ site: string, revision: string, sha256: string, summary: string,
+      findings: { type: 'array', maxItems: 12, items: hubFinding } },
+    ['site','revision','sha256','summary','findings']), write, async (db, opts) => {
+      assert(await hubAvailable(db), 'Appliquer les migrations du hub.', 503);
+      const saved = await recordHubAudit(db, opts, { origin: 'studio' });
+      return { ...saved, url: projectUrl(opts.site) };
+    }],
   studio_revision: ['Relire les fichiers, contrôles et preuves d’une version du site demandé.',
     objects({ site: string, revision: string }, ['site','revision']), read, readRevision],
   studio_check_draft: ['Contrôler la structure des pages et calculer leur empreinte, sans stockage.',

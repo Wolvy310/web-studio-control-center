@@ -5,6 +5,9 @@ import {administerStudioLink,studioMcp} from './studio-mcp.js';
 import {assertCheckoutProfile,configureRevenue,growthHealth,importRevenue,ownerRevenue,prepareRevenueDraft,runGrowth} from './revenue.js';
 import {receiveStripe} from './stripe-feed.js';
 import {revenueCss,revenueHtml,revenueJs} from './revenue-ui.js';
+import {configureAudience,importAudience,pruneAudience,recordAudience} from './audience.js';
+import {getHub,hubAvailable,recordHubAudit,setHubAction} from './hub.js';
+import {hubCss,hubHtml,hubJs} from './hub-ui.js';
 const headers={'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer','X-Frame-Options':'DENY','Permissions-Policy':'camera=(), microphone=(), geolocation=()'};
 const json=(o,status=200)=>new Response(JSON.stringify(o),{status,headers:{...headers,'Content-Type':'application/json; charset=utf-8','X-Robots-Tag':'noindex, nofollow'}});
 const text=(o,type,status=200,extra={})=>new Response(o,{status,headers:{...headers,'Content-Type':type,...extra}});
@@ -29,6 +32,23 @@ async function api(req,env,path){const db=env.DB;const m=req.method;
  if(path==='/api/setup'&&m==='POST'){const b=await body(req);if(b.confirm!==true)throw err('Confirmation requise.');const health=await installationHealth(db);if(!health.ready)throw err('Installation incomplète : terminer le déploiement Cloudflare et ses migrations.',503);return json({ok:true,health});}
  if(path==='/api/health'&&m==='GET')return json(await installationHealth(db));
  if(m==='POST'&&!(await installationHealth(db)).ready)throw err('Installation incomplète : terminer le déploiement Cloudflare et ses migrations.',503);
+ if((path==='/api/hub'||path.startsWith('/api/hub/')||path.startsWith('/api/audience/'))&&!(await hubAvailable(db))){
+  throw err('Fonctions du hub indisponibles. Appliquez les migrations Audience et Hub.',503);
+ }
+ if(path==='/api/hub'&&m==='GET'){
+  const query=new URL(req.url).searchParams;
+  return json(await getHub(db,query.get('site'),{
+   days:query.has('days')?Number(query.get('days')):30,
+   audience:query.get('audience')??'native',revenue:query.get('revenue')??undefined,
+  }));
+ }
+ if(path==='/api/audience/config'&&m==='POST')return json(await configureAudience(db,await body(req,4000)));
+ if(path==='/api/audience/import'&&m==='POST')return json(await importAudience(db,await body(req,24000)),201);
+ if(path==='/api/hub/audit'&&m==='POST'){
+  const result=await recordHubAudit(db,await body(req,36000));
+  return json(result,result.reused?200:201);
+ }
+ if(path==='/api/hub/action'&&m==='POST')return json(await setHubAction(db,await body(req,4000)));
  if(path==='/api/revenue'&&m==='GET'){
   const query=new URL(req.url).searchParams;
   return json(await ownerRevenue(db,query.get('site'),query.get('source')));
@@ -116,9 +136,27 @@ export default {async fetch(req,env,ctx){const u=new URL(req.url),p=u.pathname;t
  if(p==='/mcp')return await studioMcp(req,env);
  if(p.startsWith('/api/'))return await api(req,env,p);
  if(req.method!=='GET')return json({error:'Méthode interdite.'},405);
- if(p==='/'||p==='/review')return text(HTML.replace('<!-- revenue-panel -->',revenueHtml),'text/html; charset=utf-8',200,{'X-Robots-Tag':'noindex, nofollow','Content-Security-Policy':"default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-src blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"});
- if(p==='/zip.js')return text(ZIP,'text/javascript; charset=utf-8');if(p==='/app.js')return text(JS+revenueJs,'text/javascript; charset=utf-8');if(p==='/app.css')return text(CSS+revenueCss,'text/css; charset=utf-8');
- const match=p.match(/^\/s\/([a-z0-9][a-z0-9-]{0,39})\/(.*)$/);if(match){const file=match[2]||'index.html';if(!filename(file))throw err('Page introuvable.',404);const r=await row(env.DB,'SELECT r.* FROM sites s JOIN revisions r ON r.id=s.active AND r.site=s.id JOIN reviews v ON v.revision=r.id AND v.verdict=\'approve\' WHERE s.id=?',match[1]);if(!r||!(await checked(r,true)).ok)throw err('Site indisponible.',404);const f=JSON.parse(r.body).find(x=>x.name===file);if(!f)throw err('Page introuvable.',404);return text(f.html,'text/html; charset=utf-8',200,{'Content-Security-Policy':PUBLIC_CSP});}
+ if(p==='/'||p==='/review')return text(HTML.replace('<!-- hub-panel -->',hubHtml).replace('<!-- revenue-panel -->',revenueHtml),'text/html; charset=utf-8',200,{'X-Robots-Tag':'noindex, nofollow','Content-Security-Policy':"default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-src blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"});
+ if(p==='/zip.js')return text(ZIP,'text/javascript; charset=utf-8');if(p==='/app.js')return text(JS+revenueJs+hubJs,'text/javascript; charset=utf-8');if(p==='/app.css')return text(CSS+revenueCss+hubCss,'text/css; charset=utf-8');
+ const match=p.match(/^\/s\/([a-z0-9][a-z0-9-]{0,39})\/(.*)$/);
+ if(match){
+  const [,site,requested]=match;
+  const page=requested||'index.html';
+  if(!filename(page))throw err('Page introuvable.',404);
+  const r=await row(env.DB,"SELECT r.* FROM sites s JOIN revisions r ON r.id=s.active AND r.site=s.id JOIN reviews v ON v.revision=r.id AND v.verdict='approve' WHERE s.id=?",site);
+  if(!r||!(await checked(r,true)).ok)throw err('Site indisponible.',404);
+  const file=JSON.parse(r.body).find(item=>item.name===page);
+  if(!file)throw err('Page introuvable.',404);
+  const measure=recordAudience(env.DB,req,site,page).catch(()=>undefined);
+  if(ctx?.waitUntil)ctx.waitUntil(measure);
+  else await measure;
+  return text(file.html,'text/html; charset=utf-8',200,{'Content-Security-Policy':PUBLIC_CSP});
+ }
  return json({error:'Page introuvable.'},404);
  }catch(e){return json({error:e.status?e.message:'Opération impossible : vérifier les quotas, doublons et configuration.'},e.status||409);}},
- async scheduled(_event,env,ctx){ctx.waitUntil(Promise.all([runScheduled(env),runGrowth(env.DB)]));}};
+ async scheduled(event,env,ctx){
+  const work=[runScheduled(env),runGrowth(env.DB)];
+  const at=event?.scheduledTime??now();
+  if(Math.floor(at/60000)%60===0)work.push(pruneAudience(env.DB,at).catch(()=>undefined));
+  ctx.waitUntil(Promise.all(work));
+ }};
