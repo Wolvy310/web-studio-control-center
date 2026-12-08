@@ -1,4 +1,4 @@
-# Web Studio Control Center 0.7.0
+# Web Studio Control Center 0.7.1
 
 ## De l’audit à la mise en ligne
 
@@ -19,7 +19,7 @@ Le cron existant enregistre chaque semaine les résultats de cinq contrôles sur
 
 Une amélioration du hub prend la forme d’un commit unique sur une branche de travail, enfant direct de la version auditée. Une proposition déposée avec `studio_stage_hub_change` joint l’audit, le commit de départ, le candidat, la prochaine version et quatre preuves de recette. Le propriétaire peut ouvrir le diff GitHub et autoriser ce commit depuis le hub. Un refus ne déclenche aucun build. Un accord est révocable tant que le Worker n’a pas commencé l’envoi.
 
-Le déploiement automatique nécessite le secret Cloudflare **HUB_RELEASE_GITHUB_TOKEN**. Utilisez un jeton GitHub limité au seul dépôt `Wolvy310/web-studio-control-center` avec accès **Contents: Read and write** pour avancer `main`. Les protections de la branche continuent de s’appliquer. Saisissez-le directement dans les **Secrets** du Worker. Au prochain passage du cron après l’accord, le Worker avance GitHub sur le commit approuvé si la base correspond toujours. Le build Cloudflare exécute les tests, applique les migrations et compile l’empreinte du checkout. Le hub indique « en service » uniquement après avoir observé le commit et la version attendus dans le Worker exécuté. [Mise à jour des références GitHub](https://docs.github.com/fr/rest/git/refs#update-a-reference) · [Configuration Workers Builds](https://developers.cloudflare.com/workers/ci-cd/builds/configuration/)
+Le déploiement automatique nécessite le secret Cloudflare **HUB_RELEASE_GITHUB_TOKEN**. Utilisez un jeton GitHub limité au seul dépôt `Wolvy310/web-studio-control-center` avec accès **Contents: Read and write** pour avancer `main`. Les protections de la branche continuent de s’appliquer. Saisissez-le directement dans les **Secrets** du Worker. Au prochain passage du cron après l’accord, le Worker avance GitHub sur le commit approuvé si la base correspond toujours. La construction Wrangler intègre l’empreinte du checkout Git dans le Worker, y compris via `wrangler deploy`. Le hub indique « en service » uniquement après avoir observé le commit et la version attendus dans le Worker exécuté. [Mise à jour des références GitHub](https://docs.github.com/fr/rest/git/refs#update-a-reference) · [Construction personnalisée Wrangler](https://developers.cloudflare.com/workers/wrangler/custom-builds/)
 
 Les migrations 0008 à 0010 complètent la base sans activer une nouvelle connexion ou publier un site existant.
 
