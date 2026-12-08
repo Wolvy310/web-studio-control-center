@@ -2,6 +2,9 @@ import { audit, equal, MAX_BYTES, pack, revisionId, sha, slug, token } from './c
 import { isDigest, isRole, nonBlank, qualify, reportFormat } from './studio-quality.js';
 import { assertCheckoutProfile, growthHealth, growthTargets, readRevenue, revenueVersion } from './revenue.js';
 import { getHub, hubAvailable, recordHubAudit } from './hub.js';
+import { allowedRequirements } from './readiness.js';
+import { listSiteChanges, siteApprovalsAvailable, stageSiteChange } from './site-approvals.js';
+import { hubMaintenanceAvailable, maintenanceChecks, readHubMaintenance, stageHubChange } from './hub-maintenance.js';
 
 const versions = ['2025-11-25', '2025-06-18', '2025-03-26'];
 const day = 86400000;
@@ -119,7 +122,7 @@ async function getSite(db, opts) {
   return project;
 }
 
-async function status(db) {
+async function status(db, _opts, env) {
   let revenue;
   try {
     const [health, targets] = await Promise.all([growthHealth(db), growthTargets(db)]);
@@ -128,8 +131,14 @@ async function status(db) {
     revenue = { available: false };
   }
   const hub = await hubAvailable(db).catch(() => false);
+  const [approvals, maintenance] = await Promise.all([
+    siteApprovalsAvailable(db).catch(() => false),
+    hubMaintenanceAvailable(db).then(ready => ready ? readHubMaintenance(env) : null).catch(() => null),
+  ]);
   return { connected: true, staticOnly: true, publication: 'owner', reportFormat, version: revenueVersion, revenue,
-    ...(hub ? { hub: { available: true, projectField: 'hub', auditTool: 'studio_record_audit', auditFormat: 'web-studio-hub-audit-1' } } : {}) };
+    ...(hub ? { hub: { available: true, projectField: 'hub', auditTool: 'studio_record_audit', auditFormat: 'web-studio-hub-audit-1',
+      approvals, maintenance: maintenance ? { commit: maintenance.commit, latestAudit: maintenance.audits[0]?.id ?? null,
+        deploymentReady: maintenance.deployment.ready } : null } } : {}) };
 }
 
 async function readRevision(db, opts) {
@@ -287,6 +296,8 @@ const read = { readOnlyHint: true, openWorldHint: false };
 const write = { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false };
 const hubFinding = objects({ priority: { type: 'string', enum: ['high', 'medium', 'low'] }, area: string,
   title: string, evidence: string, action: string }, ['priority','area','title','evidence','action']);
+const maintenanceProof = objects({ id: { type: 'string', enum: maintenanceChecks }, detail: string, sha256: string },
+  ['id','detail','sha256']);
 
 const tools = {
   studio_status: ['Confirmer la liaison privée et les limites du Control Center.',
@@ -309,6 +320,19 @@ const tools = {
       const saved = await recordHubAudit(db, opts, { origin: 'studio' });
       return { ...saved, url: projectUrl(opts.site) };
     }],
+  studio_site_changes: ['Lire les propositions d’amélioration, les preuves de connexion et leur état. Les décisions se prennent dans le hub propriétaire.',
+    objects({ site: string }, ['site']), read, (db, opts) => listSiteChanges(db, opts.site)],
+  studio_stage_site_change: ['Présenter dans le hub un brouillon privé déjà vérifié, lié à l’audit de sa base et aux recommandations traitées. Cette opération ne publie rien.',
+    objects({ site: string, audit: string, revision: string, sha256: string, summary: string,
+      findings: { type: 'array', minItems: 1, maxItems: 12, items: { type: 'integer', minimum: 0, maximum: 11 } },
+      requirements: { type: 'array', maxItems: allowedRequirements.length, items: { type: 'string', enum: allowedRequirements } } },
+    ['site','audit','revision','sha256','summary','findings','requirements']), write, (db, opts) => stageSiteChange(db, opts)],
+  studio_hub_maintenance: ['Lire les audits planifiés du Control Center, les versions proposées et les déploiements réellement confirmés.',
+    objects({}, []), read, (_db, _opts, env) => readHubMaintenance(env)],
+  studio_stage_hub_change: ['Présenter un commit déjà testé sur une branche de travail. Le déploiement exige l’accord du propriétaire dans le Control Center.',
+    objects({ audit: string, base: string, candidate: string, version: string, summary: string,
+      checks: { type: 'array', minItems: 4, maxItems: 4, items: maintenanceProof } },
+    ['audit','base','candidate','version','summary','checks']), write, (db, opts) => stageHubChange(db, opts)],
   studio_revision: ['Relire les fichiers, contrôles et preuves d’une version du site demandé.',
     objects({ site: string, revision: string }, ['site','revision']), read, readRevision],
   studio_check_draft: ['Contrôler la structure des pages et calculer leur empreinte, sans stockage.',
@@ -385,7 +409,7 @@ export async function studioMcp(request, env, oauthCredential) {
           Array.isArray(options.arguments)))) {
       return bad(-32602, 'Outil ou arguments inconnus.');
     }
-    return reply(toolResult(await tools[options.name][3](env.DB, options.arguments ?? {})));
+    return reply(toolResult(await tools[options.name][3](env.DB, options.arguments ?? {}, env)));
   } catch (error) {
     return reply(toolResult({ error: error.status ? error.message : 'Opération indisponible. Vérifier la connexion et les migrations.',
       status: error.status ?? 503 }, true));

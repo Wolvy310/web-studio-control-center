@@ -1,3 +1,5 @@
+import {approvalCss, approvalJs, siteApprovalHtml} from './approval-ui.js';
+
 export const hubHtml = `
 <nav class="hub-tabs" aria-label="Rubriques du site">
   <div id="hub-tablist" role="tablist" aria-label="Pilotage du site">
@@ -6,6 +8,7 @@ export const hubHtml = `
     <button id="hub-tab-content" role="tab" type="button" aria-controls="hub-content" aria-selected="false" tabindex="-1">Contenus</button>
     <button id="hub-tab-revenue" role="tab" type="button" aria-controls="hub-revenue" aria-selected="false" tabindex="-1">Revenus</button>
     <button id="hub-tab-audits" role="tab" type="button" aria-controls="hub-audits" aria-selected="false" tabindex="-1">Audits et actions</button>
+    <button id="hub-tab-changes" role="tab" type="button" aria-controls="hub-changes" aria-selected="false" tabindex="-1">Mises en ligne</button>
     <button id="hub-tab-versions" role="tab" type="button" aria-controls="hub-versions" aria-selected="false" tabindex="-1">Versions</button>
   </div>
 </nav>
@@ -74,7 +77,7 @@ export const hubHtml = `
   <div id="hub-content-pages" class="hub-content-grid"></div>
 </section>
 <section id="hub-audits" class="hub-pane" role="tabpanel" aria-labelledby="hub-tab-audits" tabindex="0" hidden>
-  <div class="hub-pane-heading"><div><h3>Audits et actions</h3><p id="hub-audits-context" class="hub-note"></p></div><button id="hub-audit-brief" type="button" disabled>Copier la demande d’audit</button></div>
+  <div class="hub-pane-heading"><div><h3>Audits et actions</h3><p id="hub-audits-context" class="hub-note"></p></div><button id="hub-audit-brief" type="button" disabled>Copier la demande d’audit et de correction</button></div>
   <p id="hub-audits-status" class="hub-feedback" role="status"></p>
   <label for="hub-audit-request" id="hub-audit-request-label" hidden>Demande à copier</label>
   <textarea id="hub-audit-request" rows="7" readonly hidden></textarea>
@@ -91,6 +94,7 @@ export const hubHtml = `
     </details>
   </div>
 </section>
+${siteApprovalHtml}
 `;
 
 export const hubCss = `
@@ -216,7 +220,7 @@ header button{background:#f8fbfb;border-color:#aec6ca;font-size:.88rem}
   .hub-metrics dt{font-size:.78rem}
   .hub-portfolio-bar h2{font-size:20px}
 }
-`;
+` + approvalCss;
 
 export const hubJs = String.raw`
 const hubNumber = new Intl.NumberFormat('fr-FR');
@@ -263,6 +267,7 @@ function switchHubTab(name, focus = false) {
     $(tab.getAttribute('aria-controls')).hidden = !selected;
     if (selected && focus) tab.focus();
   }
+  if (name === 'changes' && current) loadSiteChanges(current.id);
 }
 for (const tab of hubTabs) tab.onclick = () => switchHubTab(tab.id.slice(8));
 $('hub-tablist').addEventListener('keydown', event => {
@@ -345,6 +350,7 @@ function prepareHubSite() {
   hubState = null;
   hubLoadedQuery = null;
   hubRead++;
+  resetSiteChanges();
   $('hub-audience-source').value = $('hub-portfolio-audience').value;
   $('hub-audience-file').value = '';
   $('hub-audit-file').value = '';
@@ -633,6 +639,7 @@ function showHubAudits(data) {
   }
   const history = $('hub-audit-history');
   history.replaceChildren();
+  const correctionBase = data.content.latestDraft ?? revision;
   if (!data.audits.length) history.append(hubEmpty('Aucun audit du Studio enregistré pour ce site.'));
   for (const audit of data.audits) {
     const node = el('details');
@@ -643,6 +650,15 @@ function showHubAudits(data) {
       const items = el('ul');
       for (const finding of audit.findings) items.append(el('li', finding.title + ' · ' + finding.action));
       node.append(items);
+      const indices = audit.findings.flatMap((finding, index) => hubOpen(finding) ? [index] : []);
+      if (audit.revision === correctionBase?.id && indices.length) {
+        button(node, 'Copier la demande de correction de cet audit', () => copyHubAuditRequest([
+          'Utilise Web Studio Evolution pour traiter un audit déjà enregistré dans le Control Center.',
+          'Site ' + data.site.id + ' · audit ' + audit.id + ' · version de départ ' + audit.revision + '.',
+          'Lis les constats réels avec studio_hub et la version de départ avec studio_revision. Examine les recommandations aux indices ' + indices.join(', ') + ' (à partir de zéro).',
+          hubCorrectionWorkflow
+        ].join('\n\n')));
+      }
     }
     history.append(node);
   }
@@ -700,6 +716,7 @@ $('hub-back').onclick = () => {
   current = null;
   hubState = null;
   hubRead++;
+  resetSiteChanges();
   $('detail').hidden = true;
   closeReview(false);
   markHubSelection();
@@ -787,19 +804,13 @@ $('hub-audit-import').onclick = () => current && task(async () => {
   await Promise.all([loadHub(site), loadHubPortfolio()]);
   $('hub-audits-status').textContent = result.reused ? 'Ce rapport figure déjà dans l’historique.' : 'Rapport enregistré dans l’historique.';
 });
-$('hub-audit-brief').onclick = () => hubState && task(async () => {
-  const {site, content, audience, revenue, period} = hubState;
-  const revision = content.revision;
-  if (!revision) return;
-  const input = {site:site.id, revision:revision.id, sha256:revision.sha256, summary:'', findings:[{priority:'high',area:'',title:'',evidence:'',action:''}]};
-  const instructions = [
-    'Utilise Web Studio Evolution pour auditer la version de ce site dans le Control Center.',
-    'Compare la qualité des contenus, le parcours, la performance, l’accessibilité et la rentabilité d’après les données réellement disponibles.',
-    hubPageRange(period) + '. Audience à examiner : ' + audience.source + '. Source de revenus : ' + revenue.source + '.',
-    'Propose les actions par priorité (high, medium ou low). Pour chacune, indique le constat vérifiable et l’action à mener. Garde les éléments manquants explicites.',
-    'Livre jusqu’à 12 propositions dans un fichier JSON selon ce modèle, avec les identifiants d’origine :',
-    JSON.stringify(input, null, 2)
-  ].join('\n\n');
+const hubCorrectionWorkflow = [
+  'Prépare une version privée couvrant les recommandations réalisables, vérifie-la et joins le dossier de livraison du service à la revue.',
+  'Dépose la version avec studio_deposit_draft, puis présente-la avec studio_stage_site_change. Indique l’identifiant d’audit, la révision proposée, son empreinte, les indices des constats couverts et les connexions nécessaires. Vérifie le résultat avec studio_site_changes.',
+  'Indique tout élément qui requiert un compte, une connexion, une donnée ou un contrôle supplémentaire. La décision de publication se prend dans Mises en ligne, depuis le hub.'
+].join('\n\n');
+
+async function copyHubAuditRequest(instructions) {
   const field = $('hub-audit-request');
   const label = $('hub-audit-request-label');
   field.value = instructions;
@@ -812,5 +823,21 @@ $('hub-audit-brief').onclick = () => hubState && task(async () => {
     field.select();
     $('hub-audits-status').textContent = 'La demande est prête à être copiée ci-dessous.';
   }
+}
+
+$('hub-audit-brief').onclick = () => hubState && task(async () => {
+  const {site, content, audience, revenue, period} = hubState;
+  const revision = content.latestDraft ?? content.revision;
+  if (!revision) return;
+  const input = {site:site.id, revision:revision.id, sha256:revision.sha256, summary:'', findings:[{priority:'high',area:'',title:'',evidence:'',action:''}]};
+  await copyHubAuditRequest([
+    'Utilise Web Studio Evolution pour auditer la version de ce site dans le Control Center.',
+    'Relis la révision exacte indiquée ci-dessous. Compare la qualité des contenus, le parcours, la performance, l’accessibilité et la rentabilité d’après les données réellement disponibles. Associe chaque observation à la version à laquelle elle s’applique.',
+    hubPageRange(period) + '. Source d’audience ' + audience.source + ' · source de revenus ' + revenue.source + '.',
+    'Propose les actions par priorité (high, medium ou low). Pour chacune, indique le constat vérifiable et l’action à mener. Garde les éléments manquants explicites.',
+    'Enregistre le rapport avec studio_record_audit selon le modèle qui suit et conserve son identifiant.',
+    JSON.stringify(input, null, 2),
+    hubCorrectionWorkflow
+  ].join('\n\n'));
 });
-`;
+` + approvalJs;

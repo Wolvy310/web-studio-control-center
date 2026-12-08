@@ -35,6 +35,13 @@ export const revenueHtml = `
       <p class="meta" id="revenue-hook-status"></p>
       <label for="revenue-hook">Adresse à enregistrer dans Stripe</label>
       <input id="revenue-hook" type="url" readonly>
+      <p class="meta">Dans Stripe, ajoutez cette adresse comme destination d’événements en production pour le compte de l’exploitant.</p>
+      <ul class="meta">
+        <li>Vérification du lien avec <code>payment_link.created</code> et <code>payment_link.updated</code></li>
+        <li>Paiements avec <code>checkout.session.completed</code> et <code>checkout.session.async_payment_succeeded</code></li>
+        <li>Remboursements avec <code>refund.created</code> et <code>refund.updated</code></li>
+      </ul>
+      <p class="meta">Après l’enregistrement de la clé de signature de cette destination, la vérification s’effectue à la réception d’une notification du lien actif. Cette étape ne déclenche aucun paiement.</p>
     </div>
     <label class="revenue-checkbox"><input type="checkbox" id="revenue-auto"> Autoriser les brouillons automatiques pour ce site</label>
     <p class="meta">Les brouillons restent privés jusqu’à l’avis et à la publication par le propriétaire.</p>

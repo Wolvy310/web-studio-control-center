@@ -1,9 +1,9 @@
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import worker from '../src/index.js';
 import { audit, pack, sha } from '../src/core.js';
-import { gates, qualify, reportFormat } from '../src/studio-quality.js';
+import { gates, projectProofFormat, qualify, reportFormat } from '../src/studio-quality.js';
 import { env } from './adapter.js';
 
 const origin = 'https://control-center.test';
@@ -66,11 +66,15 @@ test('MCP : négociation, inventaire public générique et appels privés', asyn
   const initialized = await rpc(instance, 'initialize', { protocolVersion: '2025-03-26' });
   assert.equal((await initialized.json()).result.protocolVersion, '2025-03-26');
   const available = (await (await rpc(instance, 'tools/list')).json()).result.tools;
-  assert.equal(available.length, 13);
+  assert.equal(available.length, 17);
   assert.ok(available.find(tool => tool.name === 'studio_hub')?.annotations.readOnlyHint);
   assert.equal(available.find(tool => tool.name === 'studio_record_audit')?.annotations.readOnlyHint, false);
   assert.ok(available.find(tool => tool.name === 'studio_revenue')?.annotations.readOnlyHint);
   assert.ok(available.find(tool => tool.name === 'studio_maintenance')?.annotations.readOnlyHint);
+  assert.ok(available.find(tool => tool.name === 'studio_site_changes')?.annotations.readOnlyHint);
+  assert.equal(available.find(tool => tool.name === 'studio_stage_site_change')?.annotations.readOnlyHint, false);
+  assert.ok(available.find(tool => tool.name === 'studio_hub_maintenance')?.annotations.readOnlyHint);
+  assert.equal(available.find(tool => tool.name === 'studio_stage_hub_change')?.annotations.readOnlyHint, false);
   assert.ok(available.every(tool => !/publish|approve|delete|backup/.test(tool.name)));
   const denied = await rpc(instance, 'tools/call', { name: 'studio_status' }, instance.ADMIN_TOKEN);
   assert.equal(denied.status, 401);
@@ -153,6 +157,54 @@ test('Dépôt avec relecture, reprise d’une V1 et protection contre la concurr
   assert.equal(state.site.active, null);
   assert.equal((await request(instance, '/s/test/')).status, 404);
   assert.equal(instance.sqlite.prepare('SELECT count(*) AS n FROM reviews').get().n, 0);
+});
+
+test('De l’audit Studio au site servi : seul l’accord exact du propriétaire s’applique', async t => {
+  const instance = database();
+  t.after(() => instance.sqlite.close());
+  const migrations = new URL('../migrations/', import.meta.url);
+  for (const migration of readdirSync(migrations).sort().slice(3)) {
+    instance.sqlite.exec(readFileSync(new URL(migration, migrations), 'utf8'));
+  }
+  const studio = await keyFor(instance);
+  const owner = instance.ADMIN_TOKEN;
+  const site = 'service-test';
+  const first = await call(instance, 'studio_deposit_draft',
+    { site, title: 'Recette du service', base: 'new', request_id: 'service-test-base-01',
+      files: fixture, review: await report(fixture) }, studio);
+  const audit = await call(instance, 'studio_record_audit', { site, revision: first.id, sha256: first.sha256,
+    summary: 'Audit synthétique du premier brouillon.',
+    findings: [{ priority: 'medium', area: 'Contenu', title: 'Renseigner le programme',
+      evidence: 'La page commence directement au titre.', action: 'Afficher le programme de la recette.' }] }, studio);
+  const files = [{ ...fixture[0], html: fixture[0].html.replace('</main>', '<p>Programme de la recette.</p></main>') }];
+  const review = await report(files);
+  const evidence = await sha('preuve de recette');
+  review.project_proof = { format: projectProofFormat, site, base: first.id, candidate_sha256: review.candidate_sha256, cible: 'service',
+    brief_sha256: evidence, plan_sha256: evidence, journal_sha256: evidence,
+    audits: ['cadrage', 'faisabilite', 'conception', 'realisation', 'livraison'].map((phase, index) => ({ phase, sha256: String(index).repeat(64) })),
+    exigences: [{ id: 'programme', statut: 'reussi', preuve_requise: 'execute', origine: 'local', sha256: evidence }] };
+  const draft = await call(instance, 'studio_deposit_draft',
+    { site, base: first.id, request_id: 'service-test-candidat-02', files, review }, studio);
+  const plan = await call(instance, 'studio_stage_site_change', {
+    site, audit: audit.id, revision: draft.id, sha256: draft.sha256, findings: [0], requirements: [], summary: 'Programme affiché.',
+  }, studio);
+  assert.equal(plan.status, 'pending');
+  assert.equal(plan.readiness.ready, true);
+  assert.equal((await call(instance, 'studio_site_changes', { site }, studio)).changes[0].id, plan.id);
+  assert.equal((await request(instance, '/s/' + site + '/')).status, 404);
+  const decision = { site, id: plan.id, sha256: plan.sha256, decision: 'approve', confirm: true };
+  assert.equal((await request(instance, '/api/hub/changes/decision', decision, studio)).status, 401);
+  assert.equal((await request(instance, '/api/hub/changes/decision', decision, owner, { Origin: 'https://other.invalid' })).status, 403);
+  const versions = await (await request(instance, '/api/site?id=' + site, undefined, owner)).json();
+  assert.equal(versions.revisions[0].approvalManaged, true);
+  assert.equal((await request(instance, '/api/publish', { id: draft.id, generation: 0, confirm: true }, owner)).status, 409);
+
+  const saved = await request(instance, '/api/hub/changes/decision', decision, owner);
+  assert.equal(saved.status, 200);
+  assert.equal((await saved.json()).status, 'applied');
+  assert.equal(await (await request(instance, '/s/' + site + '/')).text(), files[0].html);
+  const history = await (await request(instance, '/api/hub/changes?site=' + site, undefined, owner)).json();
+  assert.equal(history.changes[0].public, true);
 });
 
 test('Images statiques embarquées : PNG accepté, URL distante et type déguisé refusés', () => {

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import test from 'node:test';
 import worker from '../src/index.js';
+import { revenueVersion } from '../src/revenue.js';
 import { env } from './adapter.js';
 
 const origin = 'https://control-center.test';
@@ -90,7 +91,7 @@ test('hub Studio : les audits privés restent attachés à la bonne version et p
   f.migrate(/^000[67]_/);
   const { key } = await f.api('/api/studio-link', { confirm: true, action: 'rotate' });
   const status = await f.studio(key, 'studio_status', {});
-  assert.equal(status.version, '0.6.0');
+  assert.equal(status.version, revenueVersion);
   assert.equal(status.hub.auditTool, 'studio_record_audit');
   const input = { site: 'atelier', revision: revision.id, sha256: revision.hash,
     summary: 'Audit fictif sur les actions principales du site.',

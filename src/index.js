@@ -8,6 +8,8 @@ import {revenueCss,revenueHtml,revenueJs} from './revenue-ui.js';
 import {configureAudience,importAudience,pruneAudience,recordAudience} from './audience.js';
 import {getHub,hubAvailable,recordHubAudit,setHubAction} from './hub.js';
 import {hubCss,hubHtml,hubJs} from './hub-ui.js';
+import {decideSiteChange,hasSiteChangeForRevision,listSiteChanges,siteApprovalsAvailable} from './site-approvals.js';
+import {decideHubChange,readHubMaintenance,runHubRelease,runWeeklyHubAudit} from './hub-maintenance.js';
 const headers={'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer','X-Frame-Options':'DENY','Permissions-Policy':'camera=(), microphone=(), geolocation=()'};
 const json=(o,status=200)=>new Response(JSON.stringify(o),{status,headers:{...headers,'Content-Type':'application/json; charset=utf-8','X-Robots-Tag':'noindex, nofollow'}});
 const text=(o,type,status=200,extra={})=>new Response(o,{status,headers:{...headers,'Content-Type':type,...extra}});
@@ -49,6 +51,10 @@ async function api(req,env,path){const db=env.DB;const m=req.method;
   return json(result,result.reused?200:201);
  }
  if(path==='/api/hub/action'&&m==='POST')return json(await setHubAction(db,await body(req,4000)));
+ if(path==='/api/hub/changes'&&m==='GET')return json(await listSiteChanges(db,new URL(req.url).searchParams.get('site')));
+ if(path==='/api/hub/changes/decision'&&m==='POST')return json(await decideSiteChange(db,await body(req,4000)));
+ if(path==='/api/hub/maintenance'&&m==='GET')return json(await readHubMaintenance(env));
+ if(path==='/api/hub/maintenance/decision'&&m==='POST')return json(await decideHubChange(env,await body(req,4000)),202);
  if(path==='/api/revenue'&&m==='GET'){
   const query=new URL(req.url).searchParams;
   return json(await ownerRevenue(db,query.get('site'),query.get('source')));
@@ -65,11 +71,20 @@ async function api(req,env,path){const db=env.DB;const m=req.method;
  if(path==='/api/sites'&&m==='GET')return json({sites:await all(db,'SELECT * FROM sites ORDER BY name'),limits:{sites:5,revisions:8,pages:8,bytes:MAX_BYTES},cloudVerified:false});
  if(path==='/api/sites'&&m==='POST'){const b=await body(req);if(!slug(b.id)||typeof b.name!=='string'||!b.name.trim()||b.name.length>80)throw err('Nom ou identifiant invalide.');await run(db,'INSERT INTO sites(id,name) VALUES(?,?)',b.id,b.name.trim());return json({ok:true},201);}
  if(path==='/api/import'&&m==='POST'){const b=await body(req);if(!slug(b.site))throw err('Site invalide.');if(!await row(db,'SELECT id FROM sites WHERE id=?',b.site))throw err('Site introuvable.',404);let p;try{p=pack(b.files);}catch(e){throw err(e.message);}const id=token().slice(0,32),hash=await sha(p);await db.batch([db.prepare('INSERT INTO revisions(id,site,created,body,hash) VALUES(?,?,?,?,?)').bind(id,b.site,now(),p,hash),event(db,b.site,'import',id)]);return json({id,audit:audit(p)},201);}
- if(path==='/api/site'&&m==='GET'){const s=new URL(req.url).searchParams.get('id');if(!slug(s))throw err('Site invalide.');return json({autoRollback:(await row(db,'SELECT auto_rollback FROM maintenance_policy WHERE site=?',s))?.auto_rollback===1,site:await row(db,'SELECT * FROM sites WHERE id=?',s),revisions:await all(db,'SELECT r.id,r.created,r.hash,v.verdict,v.actor,v.note FROM revisions r LEFT JOIN reviews v ON v.revision=r.id WHERE r.site=? ORDER BY r.created DESC',s),events:await all(db,'SELECT kind,detail,created FROM events WHERE site=? ORDER BY id DESC LIMIT 30',s)});}
+ if(path==='/api/site'&&m==='GET'){
+  const s=new URL(req.url).searchParams.get('id');if(!slug(s))throw err('Site invalide.');
+  const revisions=await all(db,'SELECT r.id,r.created,r.hash,v.verdict,v.actor,v.note FROM revisions r LEFT JOIN reviews v ON v.revision=r.id WHERE r.site=? ORDER BY r.created DESC,r.rowid DESC',s);
+  const proposals=await siteApprovalsAvailable(db)?await all(db,'SELECT revision FROM site_changes WHERE site=?',s):[];
+  const managed=new Set(proposals.map(proposal=>proposal.revision));
+  return json({autoRollback:(await row(db,'SELECT auto_rollback FROM maintenance_policy WHERE site=?',s))?.auto_rollback===1,
+   site:await row(db,'SELECT * FROM sites WHERE id=?',s),revisions:revisions.map(item=>({...item,approvalManaged:managed.has(item.id)})),
+   events:await all(db,'SELECT kind,detail,created FROM events WHERE site=? ORDER BY id DESC LIMIT 30',s)});
+ }
  if(path==='/api/revision'&&m==='GET'){
   const r=await rev(db,new URL(req.url).searchParams.get('id'));
   const evidence=await row(db,'SELECT report FROM studio_draft_reviews WHERE revision=?',r.id).catch(()=>null);
-  return json({id:r.id,site:r.site,hash:r.hash,files:JSON.parse(r.body),audit:await checked(r),studioReview:evidence?JSON.parse(evidence.report):null});
+  return json({id:r.id,site:r.site,hash:r.hash,files:JSON.parse(r.body),audit:await checked(r),
+   approvalManaged:await hasSiteChangeForRevision(db,r.site,r.id),studioReview:evidence?JSON.parse(evidence.report):null});
  }
  if(path==='/api/policy'&&m==='POST'){const b=await body(req);if(!slug(b.site)||typeof b.autoRollback!=='boolean'||b.confirm!==true)throw err('Confirmation et préférence requises.');if(!await row(db,'SELECT id FROM sites WHERE id=?',b.site))throw err('Site introuvable.',404);await run(db,'INSERT INTO maintenance_policy(site,auto_rollback) VALUES(?,?) ON CONFLICT(site) DO UPDATE SET auto_rollback=excluded.auto_rollback',b.site,b.autoRollback?1:0);return json({ok:true,autoRollback:b.autoRollback});}
  if(path==='/api/invite'&&m==='POST'){const b=await body(req),r=await rev(db,b.id),t=token();if(await row(db,'SELECT revision FROM reviews WHERE revision=?',r.id))throw err('Avis déjà enregistré.',409);await run(db,'INSERT INTO invites(revision,token_hash,expires) VALUES(?,?,?) ON CONFLICT(revision) DO UPDATE SET token_hash=excluded.token_hash,expires=excluded.expires',r.id,await sha(t),now()+7*86400000);return json({token:t,expiresDays:7});}
@@ -77,15 +92,18 @@ async function api(req,env,path){const db=env.DB;const m=req.method;
  if(path==='/api/publish'&&m==='POST'){
   const b=await body(req),r=await rev(db,b.id);
   if(b.confirm!==true||!Number.isSafeInteger(b.generation)||b.generation<0)throw err('Confirmation et génération requises.');
+  if(await hasSiteChangeForRevision(db,r.site,r.id))throw err('Utilisez la proposition liée à cette version dans Mises en ligne.',409);
   if(!(await checked(r)).ok)throw err('Audit bloquant.',409);
   const checkout=await assertCheckoutProfile(db,r.site,JSON.parse(r.body));
   const paymentGuard=checkout?' AND EXISTS(SELECT 1 FROM revenue_settings WHERE site=? AND scope IS NOT NULL AND checkout=?)':'';
+  const proposalGuard=await siteApprovalsAvailable(db)?' AND NOT EXISTS(SELECT 1 FROM site_changes WHERE site=sites.id AND revision=?)':'';
   const published=await row(db,`UPDATE sites
     SET active=?,generation=generation+1,health='à surveiller'
     WHERE id=? AND generation=? AND EXISTS(
       SELECT 1 FROM reviews WHERE revision=? AND verdict='approve'
-    )${paymentGuard} RETURNING id`,r.id,r.site,b.generation,r.id,...(checkout?[r.site,checkout]:[]));
+    )${paymentGuard}${proposalGuard} RETURNING id`,r.id,r.site,b.generation,r.id,...(checkout?[r.site,checkout]:[]),...(proposalGuard?[r.id]:[]));
   if(!published){
+    if(await hasSiteChangeForRevision(db,r.site,r.id))throw err('Utilisez la proposition liée à cette version dans Mises en ligne.',409);
     const state=await row(db,'SELECT generation FROM sites WHERE id=?',r.site);
     if(state?.generation!==b.generation)throw err('La version du site a changé. Actualisez le dossier avant de publier.',409);
     if(!await row(db,"SELECT revision FROM reviews WHERE revision=? AND verdict='approve'",r.id))throw err('Avis favorable requis pour cette version.',409);
@@ -155,8 +173,11 @@ export default {async fetch(req,env,ctx){const u=new URL(req.url),p=u.pathname;t
  return json({error:'Page introuvable.'},404);
  }catch(e){return json({error:e.status?e.message:'Opération impossible : vérifier les quotas, doublons et configuration.'},e.status||409);}},
  async scheduled(event,env,ctx){
-  const work=[runScheduled(env),runGrowth(env.DB)];
+  const integrity=runScheduled(env);
+  const checkHub=()=>runWeeklyHubAudit(env,now());
+  const work=[integrity,runGrowth(env.DB),integrity.then(checkHub,checkHub)];
   const at=event?.scheduledTime??now();
+  work.push(runHubRelease(env,at));
   if(Math.floor(at/60000)%60===0)work.push(pruneAudience(env.DB,at).catch(()=>undefined));
   ctx.waitUntil(Promise.all(work));
  }};

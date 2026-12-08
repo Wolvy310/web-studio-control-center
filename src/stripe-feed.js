@@ -1,9 +1,11 @@
 import { enc } from './core.js';
+import { recordStripeConnection } from './readiness.js';
 import { incoming, stripeSecret, writeEntry } from './revenue.js';
 
 const problem = (message, status = 400) => Object.assign(new Error(message), { status });
 const saleEvents = new Set(['checkout.session.completed', 'checkout.session.async_payment_succeeded']);
 const refundEvents = new Set(['refund.created', 'refund.updated']);
+const linkEvents = new Set(['payment_link.created', 'payment_link.updated']);
 const id = (value, prefix) => typeof value === 'string' && value.startsWith(prefix) && /^[a-zA-Z0-9_]{8,140}$/.test(value);
 
 async function webhookBody(request) {
@@ -54,8 +56,13 @@ export async function receiveStripe(request, env, endpoint, at = Date.now()) {
   const event = await signedEvent(request, env, config, at);
   const item = event?.data?.object;
   const occurred = event?.created * 1000;
-  if (event?.livemode !== true || event.account || event.context || item?.currency !== 'eur' ||
+  if (event?.livemode !== true || event.account || event.context ||
       !Number.isSafeInteger(occurred) || occurred < Date.UTC(2000, 0, 1) || occurred > at + 300000) return { ok: true };
+  if (linkEvents.has(event.type)) {
+    await recordStripeConnection(env.DB, config, item, occurred, at);
+    return { ok: true };
+  }
+  if (item?.currency !== 'eur') return { ok: true };
 
   let entry;
   if (saleEvents.has(event.type) && item.object === 'checkout.session' && item.payment_link === config.stripe_link &&
