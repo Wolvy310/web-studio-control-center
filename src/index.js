@@ -10,6 +10,7 @@ import {getHub,hubAvailable,recordHubAudit,setHubAction} from './hub.js';
 import {hubCss,hubHtml,hubJs} from './hub-ui.js';
 import {decideSiteChange,hasSiteChangeForRevision,listSiteChanges,siteApprovalsAvailable} from './site-approvals.js';
 import {decideHubChange,readHubMaintenance,runHubRelease,runWeeklyHubAudit} from './hub-maintenance.js';
+import {archiveConflict,deleteTrashedSite,listTrashedSites,listWorkspaceSites,presentSite,requireWorkspaceSite,restoreTrashedSite,siteBackup,trashSite,workspaceSite} from './site-lifecycle.js';
 const headers={'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer','X-Frame-Options':'DENY','Permissions-Policy':'camera=(), microphone=(), geolocation=()'};
 const json=(o,status=200)=>new Response(JSON.stringify(o),{status,headers:{...headers,'Content-Type':'application/json; charset=utf-8','X-Robots-Tag':'noindex, nofollow'}});
 const text=(o,type,status=200,extra={})=>new Response(o,{status,headers:{...headers,'Content-Type':type,...extra}});
@@ -18,7 +19,7 @@ const row=(db,q,...a)=>db.prepare(q).bind(...a).first(); const all=async(db,q,..
 const key=r=>r.headers.get('Authorization')?.match(/^Bearer ([0-9a-f]{64})$/)?.[1];
 async function owner(req,env){if(!/^[a-f0-9]{64}$/.test(env.ADMIN_TOKEN||''))throw err('Installation à terminer : clé secrète absente ou invalide.',503);if(!await equal(key(req),env.ADMIN_TOKEN))throw err('Accès refusé.',401);}
 async function body(req,limit=MAX_BYTES+20000){if(!req.headers.get('content-type')?.startsWith('application/json'))throw err('JSON requis.',415);const reader=req.body?.getReader();if(!reader)throw err('Données manquantes.');const parts=[];let n=0;while(true){const {done,value}=await reader.read();if(done)break;n+=value.length;if(n>limit){await reader.cancel();throw err('Import trop volumineux.',413);}parts.push(value);}const buf=new Uint8Array(n);let i=0;for(const p of parts){buf.set(p,i);i+=p.length;}try{return JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(buf));}catch{throw err('Données invalides.');}}
-async function rev(db,id){if(!revisionId(id))throw err('Version invalide.');const r=await row(db,'SELECT * FROM revisions WHERE id=?',id);if(!r)throw err('Version introuvable.',404);return r;}
+async function rev(db,id){if(!revisionId(id))throw err('Version invalide.');const r=await row(db,'SELECT * FROM revisions WHERE id=?',id);if(!r||!await workspaceSite(db,r.site))throw err('Version introuvable.',404);return r;}
 async function checked(r,historical=false){try{if(pack(JSON.parse(r.body))!==r.body||await sha(r.body)!==r.hash)return {ok:false,errors:['Empreinte invalide'],warnings:[]};return audit(r.body,{historical});}catch{return {ok:false,errors:['Contenu invalide'],warnings:[]};}}
 const event=(db,site,kind,detail)=>db.prepare('INSERT INTO events(site,kind,detail,created) VALUES(?,?,?,?)').bind(site,kind,detail,now());
 async function invite(req,db){const t=key(req);if(!t)throw err('Invitation invalide.',401);const i=await row(db,'SELECT * FROM invites WHERE token_hash=? AND expires>?',await sha(t),now());if(!i)throw err('Invitation expirée ou invalide.',401);return i;}
@@ -68,16 +69,22 @@ async function api(req,env,path){const db=env.DB;const m=req.method;
   try{return json(await administerStudioLink(req,db,b),200);}
   catch(e){if(e.status)throw e;throw err('Liaison indisponible : appliquer la migration Studio du Control Center.',503);}
  }
- if(path==='/api/sites'&&m==='GET')return json({sites:await all(db,'SELECT * FROM sites ORDER BY name'),limits:{sites:5,revisions:8,pages:8,bytes:MAX_BYTES},cloudVerified:false});
+ if(path==='/api/sites'&&m==='GET')return json({...await listWorkspaceSites(db),limits:{sites:5,revisions:8,pages:8,bytes:MAX_BYTES},cloudVerified:false});
  if(path==='/api/sites'&&m==='POST'){const b=await body(req);if(!slug(b.id)||typeof b.name!=='string'||!b.name.trim()||b.name.length>80)throw err('Nom ou identifiant invalide.');await run(db,'INSERT INTO sites(id,name) VALUES(?,?)',b.id,b.name.trim());return json({ok:true},201);}
- if(path==='/api/import'&&m==='POST'){const b=await body(req);if(!slug(b.site))throw err('Site invalide.');if(!await row(db,'SELECT id FROM sites WHERE id=?',b.site))throw err('Site introuvable.',404);let p;try{p=pack(b.files);}catch(e){throw err(e.message);}const id=token().slice(0,32),hash=await sha(p);await db.batch([db.prepare('INSERT INTO revisions(id,site,created,body,hash) VALUES(?,?,?,?,?)').bind(id,b.site,now(),p,hash),event(db,b.site,'import',id)]);return json({id,audit:audit(p)},201);}
+ if(path==='/api/sites/trash'&&m==='GET')return json(await listTrashedSites(db));
+ if(path==='/api/sites/trash'&&m==='POST')return json(await trashSite(db,await body(req,4000)));
+ if(path==='/api/sites/restore'&&m==='POST')return json(await restoreTrashedSite(db,await body(req,4000)));
+ if(path==='/api/sites/delete'&&m==='POST')return json(await deleteTrashedSite(db,await body(req,4000)));
+ if(path==='/api/import'&&m==='POST'){const b=await body(req);await requireWorkspaceSite(db,b.site);let p;try{p=pack(b.files);}catch(e){throw err(e.message);}const id=token().slice(0,32),hash=await sha(p);await db.batch([db.prepare('INSERT INTO revisions(id,site,created,body,hash) VALUES(?,?,?,?,?)').bind(id,b.site,now(),p,hash),event(db,b.site,'import',id)]);return json({id,audit:audit(p)},201);}
  if(path==='/api/site'&&m==='GET'){
   const s=new URL(req.url).searchParams.get('id');if(!slug(s))throw err('Site invalide.');
+  const site=await workspaceSite(db,s);
+  if(!site)return json({site:null,autoRollback:false,revisions:[],events:[]});
   const revisions=await all(db,'SELECT r.id,r.created,r.hash,v.verdict,v.actor,v.note FROM revisions r LEFT JOIN reviews v ON v.revision=r.id WHERE r.site=? ORDER BY r.created DESC,r.rowid DESC',s);
   const proposals=await siteApprovalsAvailable(db)?await all(db,'SELECT revision FROM site_changes WHERE site=?',s):[];
   const managed=new Set(proposals.map(proposal=>proposal.revision));
   return json({autoRollback:(await row(db,'SELECT auto_rollback FROM maintenance_policy WHERE site=?',s))?.auto_rollback===1,
-   site:await row(db,'SELECT * FROM sites WHERE id=?',s),revisions:revisions.map(item=>({...item,approvalManaged:managed.has(item.id)})),
+   site:presentSite(site),revisions:revisions.map(item=>({...item,approvalManaged:managed.has(item.id)})),
    events:await all(db,'SELECT kind,detail,created FROM events WHERE site=? ORDER BY id DESC LIMIT 30',s)});
  }
  if(path==='/api/revision'&&m==='GET'){
@@ -86,7 +93,7 @@ async function api(req,env,path){const db=env.DB;const m=req.method;
   return json({id:r.id,site:r.site,hash:r.hash,files:JSON.parse(r.body),audit:await checked(r),
    approvalManaged:await hasSiteChangeForRevision(db,r.site,r.id),studioReview:evidence?JSON.parse(evidence.report):null});
  }
- if(path==='/api/policy'&&m==='POST'){const b=await body(req);if(!slug(b.site)||typeof b.autoRollback!=='boolean'||b.confirm!==true)throw err('Confirmation et préférence requises.');if(!await row(db,'SELECT id FROM sites WHERE id=?',b.site))throw err('Site introuvable.',404);await run(db,'INSERT INTO maintenance_policy(site,auto_rollback) VALUES(?,?) ON CONFLICT(site) DO UPDATE SET auto_rollback=excluded.auto_rollback',b.site,b.autoRollback?1:0);return json({ok:true,autoRollback:b.autoRollback});}
+ if(path==='/api/policy'&&m==='POST'){const b=await body(req);if(!slug(b.site)||typeof b.autoRollback!=='boolean'||b.confirm!==true)throw err('Confirmation et préférence requises.');await requireWorkspaceSite(db,b.site);await run(db,'INSERT INTO maintenance_policy(site,auto_rollback) VALUES(?,?) ON CONFLICT(site) DO UPDATE SET auto_rollback=excluded.auto_rollback',b.site,b.autoRollback?1:0);return json({ok:true,autoRollback:b.autoRollback});}
  if(path==='/api/invite'&&m==='POST'){const b=await body(req),r=await rev(db,b.id),t=token();if(await row(db,'SELECT revision FROM reviews WHERE revision=?',r.id))throw err('Avis déjà enregistré.',409);await run(db,'INSERT INTO invites(revision,token_hash,expires) VALUES(?,?,?) ON CONFLICT(revision) DO UPDATE SET token_hash=excluded.token_hash,expires=excluded.expires',r.id,await sha(t),now()+7*86400000);return json({token:t,expiresDays:7});}
  if(path==='/api/owner-review'&&m==='POST'){const b=await body(req),r=await rev(db,b.id);if(b.confirm!==true||typeof b.note!=='string'||b.note.trim().length<5||b.note.length>1000)throw err('Avis motivé et confirmation requis.');if(!(await checked(r)).ok)throw err('Audit technique bloquant.',409);await run(db,`INSERT INTO reviews(revision,verdict,actor,note,created) VALUES(?,'approve','propriétaire',?,?)`,r.id,b.note,now());return json({ok:true});}
  if(path==='/api/publish'&&m==='POST'){
@@ -114,6 +121,7 @@ async function api(req,env,path){const db=env.DB;const m=req.method;
  if(path==='/api/unpublish'&&m==='POST'){
   const b=await body(req);
   if(!slug(b.site)||b.confirm!==true||!Number.isSafeInteger(b.generation))throw err('Confirmation requise.');
+  await requireWorkspaceSite(db,b.site);
   const removed=await row(db,`UPDATE sites
     SET active=NULL,generation=generation+1,health='hors ligne'
     WHERE id=? AND generation=? RETURNING id`,b.site,b.generation);
@@ -126,7 +134,7 @@ async function api(req,env,path){const db=env.DB;const m=req.method;
  const hashes=[];for(const old of b.revisions){if(typeof old.body!=='string'||typeof old.hash!=='string')throw err('Sauvegarde invalide.');let p;try{p=pack(JSON.parse(old.body));}catch{throw err('Sauvegarde invalide.');}if(p!==old.body||await sha(p)!==old.hash)throw err('Empreinte de sauvegarde invalide.');hashes.push(old.hash);stmts.push(db.prepare('INSERT INTO revisions(id,site,created,body,hash) VALUES(?,?,?,?,?)').bind(token().slice(0,32),b.site.id,now(),p,old.hash));}
  stmts.push(event(db,b.site.id,'restauration','Versions réimportées en brouillons, sans avis ni publication'));await db.batch(stmts);return json({ok:true,restored:hashes.length,active:null});
  }
- if(path==='/api/backup'&&m==='GET'){const [sites,revisions,reviews,events]=await db.batch(['SELECT * FROM sites','SELECT * FROM revisions','SELECT * FROM reviews','SELECT * FROM events'].map(q=>db.prepare(q)));return json({format:'wsc-backup-1',sites:sites.results,revisions:revisions.results,reviews:reviews.results,events:events.results});}
+ if(path==='/api/backup'&&m==='GET')return json(await siteBackup(db,new URL(req.url).searchParams.get('site')));
  throw err('Fonction inconnue.',404);
 }
 export async function monitor(env){const db=env.DB;const s=await row(db,'SELECT * FROM sites WHERE active IS NOT NULL ORDER BY checked,id LIMIT 1');if(!s)return {checked:false};const r=await row(db,'SELECT * FROM revisions WHERE id=?',s.active);const verdict=!!r&&r.site===s.id&&!!await row(db,"SELECT revision FROM reviews WHERE revision=? AND verdict='approve'",s.active)&&(await checked(r,true)).ok;
@@ -171,7 +179,7 @@ export default {async fetch(req,env,ctx){const u=new URL(req.url),p=u.pathname;t
   return text(file.html,'text/html; charset=utf-8',200,{'Content-Security-Policy':PUBLIC_CSP});
  }
  return json({error:'Page introuvable.'},404);
- }catch(e){return json({error:e.status?e.message:'Opération impossible : vérifier les quotas, doublons et configuration.'},e.status||409);}},
+ }catch(e){if(archiveConflict(e))return json({error:'Ce site a été placé dans la corbeille. Actualisez le tableau de bord.'},409);return json({error:e.status?e.message:'Opération impossible : vérifier les quotas, doublons et configuration.'},e.status||409);}},
  async scheduled(event,env,ctx){
   const integrity=runScheduled(env);
   const checkHub=()=>runWeeklyHubAudit(env,now());

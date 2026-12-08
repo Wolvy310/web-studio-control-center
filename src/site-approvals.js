@@ -1,6 +1,7 @@
 import { audit, pack, revisionId, sha, slug } from './core.js';
 import { allowedRequirements, getReadiness, readinessPublicationGuard } from './readiness.js';
 import { assertCheckoutProfile } from './revenue.js';
+import { requireWorkspaceSite } from './site-lifecycle.js';
 import { isDigest, qualify, qualifyProjectProof } from './studio-quality.js';
 
 const select = (db, sql, ...bindings) => db.prepare(sql).bind(...bindings).first();
@@ -31,6 +32,16 @@ export async function hasSiteChangeForRevision(db, site, revision) {
 async function requireSiteApprovals(db, site) {
   if (!slug(site)) throw problem('Site invalide.');
   if (!await siteApprovalsAvailable(db)) throw problem('Le suivi des propositions requiert la migration du Control Center.', 503);
+  await requireWorkspaceSite(db, site);
+}
+
+export async function pendingSiteChangeCounts(db) {
+  if (!await siteApprovalsAvailable(db)) return new Map();
+  const { results } = await db.prepare(`SELECT site,count(*) AS pending FROM site_changes
+    WHERE status='pending' AND ${currentSnapshot}
+      AND NOT EXISTS(SELECT 1 FROM reviews WHERE revision=site_changes.revision AND verdict='reject')
+    GROUP BY site`).all();
+  return new Map(results.map(row => [row.site, row.pending]));
 }
 
 function parsed(value) {

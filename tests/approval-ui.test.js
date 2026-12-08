@@ -59,7 +59,7 @@ test('les deux écrans figurent dans les ressources servies, dont le panneau acc
   assert.match(HTML, /id="hub-maintenance"/);
   assert.match(hubHtml, /role="tab" type="button" aria-controls="hub-changes"/);
   assert.match(hubHtml, /id="hub-changes".*aria-labelledby="hub-tab-changes"/);
-  assert.match(JS, /if\(!v\.approvalManaged&&v\.verdict==='approve'/);
+  assert.match(JS, /!version\.approvalManaged && version\.verdict === 'approve'/);
   assert.doesNotThrow(() => new vm.Script(JS.slice(JS.indexOf('\n') + 1) + revenueJs + hubJs));
 });
 

@@ -5,6 +5,7 @@ import { getHub, hubAvailable, recordHubAudit } from './hub.js';
 import { allowedRequirements } from './readiness.js';
 import { listSiteChanges, siteApprovalsAvailable, stageSiteChange } from './site-approvals.js';
 import { hubMaintenanceAvailable, maintenanceChecks, readHubMaintenance, stageHubChange } from './hub-maintenance.js';
+import { archiveConflict, requireWorkspaceSite, siteLifecycleAvailable, workspaceSite } from './site-lifecycle.js';
 
 const versions = ['2025-11-25', '2025-06-18', '2025-03-26'];
 const day = 86400000;
@@ -99,8 +100,10 @@ async function studioHub(db, site, filters) {
 
 async function getSite(db, opts) {
   assert(slug(opts.site), 'Identifiant de site invalide.');
-  const site = await select(db, 'SELECT id, name, active, health, generation FROM sites WHERE id = ?', opts.site);
-  if (!site) return { site: null, revisions: [] };
+  const stored = await workspaceSite(db, opts.site);
+  if (!stored) return { site: null, revisions: [] };
+  const { id, name, active, health, generation } = stored;
+  const site = { id, name, active, health, generation };
   const revisions = await rows(db, `SELECT r.id, r.created, r.hash, v.verdict,
       (q.revision IS NOT NULL) AS hasStudioReview FROM revisions r
     LEFT JOIN reviews v ON v.revision = r.id
@@ -131,18 +134,20 @@ async function status(db, _opts, env) {
     revenue = { available: false };
   }
   const hub = await hubAvailable(db).catch(() => false);
-  const [approvals, maintenance] = await Promise.all([
+  const [approvals, maintenance, trashAvailable] = await Promise.all([
     siteApprovalsAvailable(db).catch(() => false),
     hubMaintenanceAvailable(db).then(ready => ready ? readHubMaintenance(env) : null).catch(() => null),
+    siteLifecycleAvailable(db).catch(() => false),
   ]);
   return { connected: true, staticOnly: true, publication: 'owner', reportFormat, version: revenueVersion, revenue,
     ...(hub ? { hub: { available: true, projectField: 'hub', auditTool: 'studio_record_audit', auditFormat: 'web-studio-hub-audit-1',
-      approvals, maintenance: maintenance ? { commit: maintenance.commit, latestAudit: maintenance.audits[0]?.id ?? null,
+      approvals, trashAvailable, maintenance: maintenance ? { commit: maintenance.commit, latestAudit: maintenance.audits[0]?.id ?? null,
         deploymentReady: maintenance.deployment.ready } : null } } : {}) };
 }
 
 async function readRevision(db, opts) {
   assert(slug(opts.site) && revisionId(opts.revision), 'Site ou version invalide.');
+  await requireWorkspaceSite(db, opts.site);
   const revision = await select(db, `SELECT r.id, r.site, r.hash, r.body, q.report
     FROM revisions r LEFT JOIN studio_draft_reviews q ON q.revision = r.id
     WHERE r.id = ? AND r.site = ?`, opts.revision, opts.site);
@@ -174,6 +179,8 @@ async function depositDraft(db, opts) {
   if (opts.base === 'new') assert(nonBlank(opts.title, 1, 80), 'Nom du nouveau site requis.');
   assert(nonBlank(opts.request_id, 12, 72) && /^[a-zA-Z0-9-]+$/.test(opts.request_id),
     'Identifiant de demande stable requis.');
+  const site = await select(db, 'SELECT * FROM sites WHERE id = ?', opts.site);
+  assert(!site?.trashed_at, 'Site introuvable.', 404);
   const content = await checkPages(opts.files);
   const report = JSON.stringify(opts.review ?? null);
   assert(new TextEncoder().encode(report).length <= 48000, 'Registre des audits trop volumineux.');
@@ -192,7 +199,6 @@ async function depositDraft(db, opts) {
     return { id, sha256: content.sha256, status: 'draft', reused: true, url: projectUrl(opts.site) };
   }
 
-  const site = await select(db, 'SELECT id FROM sites WHERE id = ?', opts.site);
   const base = (await latest(db, opts.site))?.id ?? null;
   assert(opts.base === 'new' ? !site : site && (opts.base === 'empty' ? !base : base === opts.base),
     'Le projet a changé. Relire le site et reprendre à partir de sa version la plus récente.', 409);
@@ -216,7 +222,8 @@ async function depositDraft(db, opts) {
   );
   try {
     await db.batch(statements);
-  } catch {
+  } catch (error) {
+    if (archiveConflict(error)) throw problem('Ce site a été placé dans la corbeille.', 409);
     const saved = await select(db, `SELECT r.hash, q.report FROM revisions r JOIN studio_draft_reviews q
       ON q.revision=r.id WHERE r.id=? AND r.site=?`, id, opts.site);
     if (saved?.hash === content.sha256 && saved.report === report) {
@@ -411,6 +418,7 @@ export async function studioMcp(request, env, oauthCredential) {
     }
     return reply(toolResult(await tools[options.name][3](env.DB, options.arguments ?? {}, env)));
   } catch (error) {
+    if (archiveConflict(error)) return reply(toolResult({ error: 'Ce site a été placé dans la corbeille.', status: 409 }, true));
     return reply(toolResult({ error: error.status ? error.message : 'Opération indisponible. Vérifier la connexion et les migrations.',
       status: error.status ?? 503 }, true));
   }

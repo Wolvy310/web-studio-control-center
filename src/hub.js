@@ -1,6 +1,8 @@
 import { audit, enc, MAX_BYTES, pack, revisionId, sha, slug } from './core.js';
 import { audiencePortfolio, audienceSnapshot } from './audience.js';
 import { hubRevenue, revenueVersion } from './revenue.js';
+import { requireWorkspaceSite, siteLifecycleAvailable } from './site-lifecycle.js';
+import { pendingSiteChangeCounts } from './site-approvals.js';
 
 export const hubVersion = revenueVersion;
 const statuses = new Set(['open', 'planned', 'done', 'dismissed']);
@@ -20,10 +22,8 @@ export async function hubAvailable(db) {
 }
 
 async function findSite(db, site) {
-  if (!slug(site)) throw problem('Site invalide.');
-  const found = await select(db, 'SELECT id, name, active FROM sites WHERE id = ?', site);
-  if (!found) throw problem('Site introuvable.', 404);
-  return found;
+  const { id, name, active } = await requireWorkspaceSite(db, site);
+  return { id, name, active };
 }
 
 function cleanText(value, label, max) {
@@ -61,6 +61,7 @@ export async function recordHubAudit(db, input, { origin = 'import', at = Date.n
       !Array.isArray(findings) || findings.length > maxFindings) {
     throw problem('Audit invalide. Renseignez le site, la révision, l’empreinte et une liste de 12 recommandations au maximum.');
   }
+  await requireWorkspaceSite(db, site);
   const candidate = await select(db, 'SELECT body, hash FROM revisions WHERE id = ? AND site = ?', revision, site);
   if (!candidate) throw problem('Version introuvable pour ce site.', 404);
   if (candidate.hash !== sha256 || !await exactPages(candidate)) {
@@ -265,35 +266,37 @@ async function siteMetrics(db, site, { days, audience, revenue, at }) {
 }
 
 async function portfolio(db, options) {
-  const [sites, records, states] = await Promise.all([
-    rows(db, `SELECT s.id, s.name, s.active,
-      coalesce(s.active, (SELECT id FROM revisions WHERE site = s.id ORDER BY created DESC, rowid DESC LIMIT 1)) AS selected
-      FROM sites s ORDER BY s.name COLLATE NOCASE, s.id`),
+  const visible = await siteLifecycleAvailable(db) ? 's.trashed_at IS NULL' : '1=1';
+  const [sites, records, states, pending] = await Promise.all([
+    rows(db, `SELECT s.id, s.name, s.active
+      FROM sites s WHERE ${visible} ORDER BY s.name COLLATE NOCASE, s.id`),
     rows(db, `WITH targets(site, revision) AS (
-      SELECT id, active FROM sites WHERE active IS NOT NULL
+      SELECT s.id, s.active FROM sites s WHERE s.active IS NOT NULL AND ${visible}
       UNION
-      SELECT s.id, (SELECT id FROM revisions WHERE site = s.id ORDER BY created DESC, rowid DESC LIMIT 1) FROM sites s
+      SELECT s.id, (SELECT id FROM revisions WHERE site = s.id ORDER BY created DESC, rowid DESC LIMIT 1)
+      FROM sites s WHERE ${visible}
     )
     SELECT a.id, a.site, a.findings FROM targets t JOIN hub_audits a ON a.id = (
       SELECT id FROM hub_audits WHERE site = t.site AND revision = t.revision ORDER BY created DESC, rowid DESC LIMIT 1
     )`),
-    rows(db, 'SELECT site, id, status FROM hub_actions'),
+    rows(db, `SELECT a.site, a.id, a.status FROM hub_actions a JOIN sites s ON s.id=a.site WHERE ${visible}`),
+    pendingSiteChangeCounts(db),
   ]);
   const audienceBySite = await audiencePortfolio(db, sites.map(site => site.id), {
     days: options.days, source: options.audience, at: options.at,
   });
   const to = Math.floor(options.at / day) * day;
   const from = to - options.days * day;
-  return Promise.all(sites.map(async ({ selected, ...site }) => {
+  return Promise.all(sites.map(async site => {
     const audience = audienceBySite.get(site.id);
     const revenue = await hubRevenue(db, site.id, options.revenue, from, to, options.at);
     const status = new Map(states.filter(entry => entry.site === site.id).map(entry => [entry.id, entry.status]));
     const auditActions = records.filter(record => record.site === site.id).reduce((count, record) => count +
       JSON.parse(record.findings).filter((_, index) => stillOpen(status.get(auditActionId(record.id, index)) ?? 'open')).length, 0);
-    const systemActions = [...rules].filter(rule => stillOpen(status.get(systemActionId(rule, site.id, selected)))).length;
     return { ...site, views: audience.views, todayViews: audience.todayViews,
       net: revenue.entries ? revenue.net : null, balance: revenue.entries ? revenue.balance : null,
-      entries: revenue.entries, openActions: auditActions + systemActions };
+      audienceSource: options.audience, revenueSource: revenue.source, revenueConfigured: revenue.configured,
+      entries: revenue.entries, openActions: auditActions, pendingChanges: pending.get(site.id) ?? 0 };
   }));
 }
 

@@ -1,7 +1,8 @@
-import { audit, enc, pack, sha, slug, token } from './core.js';
+import { audit, enc, pack, sha, token } from './core.js';
 import { checkoutDestination, checkoutLinks } from './checkout.js';
+import { requireWorkspaceSite, siteLifecycleAvailable } from './site-lifecycle.js';
 
-export const revenueVersion = '0.7.0';
+export const revenueVersion = '0.8.0';
 const day = 86400000;
 const sources = ['csv', 'stripe'];
 const scopes = ['personal', 'business', 'association', 'client'];
@@ -17,13 +18,6 @@ const occurredAt = (value, at) => {
   if (!Number.isFinite(date) || new Date(date).toISOString().slice(0, 10) !== value.slice(0, 10)) return null;
   return parsed >= Date.UTC(2000, 0, 1) && parsed <= at + 5 * 60000 ? parsed : null;
 };
-
-async function findSite(db, site) {
-  if (!slug(site)) throw problem('Site invalide.');
-  const result = await select(db, 'SELECT id,active,generation FROM sites WHERE id=?', site);
-  if (!result) throw problem('Site introuvable.', 404);
-  return result;
-}
 
 const bytes = (hex) => Uint8Array.from(hex.match(/../g), (part) => parseInt(part, 16));
 const hex = (array) => Array.from(array, (part) => part.toString(16).padStart(2, '0')).join('');
@@ -48,7 +42,7 @@ export async function stripeSecret(env, config) {
 
 export async function configureRevenue(env, input) {
   const db = env.DB;
-  await findSite(db, input.site);
+  await requireWorkspaceSite(db, input.site);
   if (!sources.includes(input.channel) || typeof input.autoDrafts !== 'boolean') throw problem('Source ou réglage invalide.');
   const operator = typeof input.operator === 'string' ? input.operator.trim() : '';
   if (!scopes.includes(input.scope) || !operator || operator.length > 100 || /[\u0000-\u001f]/.test(operator)) {
@@ -109,7 +103,7 @@ export function writeEntry(db, config, channel, item, at) {
 }
 
 export async function importRevenue(db, input, at = Date.now()) {
-  await findSite(db, input.site);
+  await requireWorkspaceSite(db, input.site);
   const config = await activeSettings(db, input.site);
   if (!config?.scope || !config.operator) throw problem('Déclarez d’abord l’exploitant de ce site dans les réglages des revenus.', 409);
   if (!Array.isArray(input.entries) || !input.entries.length || input.entries.length > 40) throw problem('Saisissez 1 à 40 opérations par lot.');
@@ -236,13 +230,13 @@ async function revenueSnapshot(db, site, config, channel, at) {
 }
 
 export async function readRevenue(db, id, channel, at = Date.now()) {
-  const [site, config] = await Promise.all([findSite(db, id), activeSettings(db, id)]);
+  const [site, config] = await Promise.all([requireWorkspaceSite(db, id), activeSettings(db, id)]);
   if (!config?.scope) return { available: false, site: site.id, reason: 'Exploitant du projet à confirmer.' };
   return revenueSnapshot(db, site, config, channel, at);
 }
 
 export async function ownerRevenue(db, id, channel) {
-  const [site, config] = await Promise.all([findSite(db, id), activeSettings(db, id)]);
+  const [site, config] = await Promise.all([requireWorkspaceSite(db, id), activeSettings(db, id)]);
   const result = await revenueSnapshot(db, site, config, channel, Date.now());
   return { ...result, configured: {
     source: config?.channel ?? 'csv', checkout: config?.checkout ?? '', autoDrafts: config?.auto_drafts === 1,
@@ -253,7 +247,7 @@ export async function ownerRevenue(db, id, channel) {
 }
 
 export async function prepareRevenueDraft(db, input) {
-  const site = await findSite(db, input.site);
+  const site = await requireWorkspaceSite(db, input.site);
   const config = await activeSettings(db, input.site);
   const proposal = await assessCheckout(db, site, config);
   if (proposal.state !== 'ready') return { state: proposal.state, reason: proposal.reason, id: proposal.draft ?? null };
@@ -291,11 +285,15 @@ export async function prepareRevenueDraft(db, input) {
 }
 
 export async function growthHealth(db) {
+  const visible = await siteLifecycleAvailable(db) ? ' AND s.trashed_at IS NULL' : '';
   const [last, payments] = await Promise.all([
     select(db, 'SELECT checked,version,outcome FROM studio_maintenance WHERE slot=1'),
-    select(db, `SELECT (SELECT count(*) FROM revenue_settings WHERE channel='stripe' AND sealed IS NOT NULL) AS stripeReady,
-      (SELECT count(*) FROM retired_payment_settings WHERE channel='helloasso') AS retiredLiveConfigurations,
-      (SELECT count(*) FROM revenue_entries WHERE channel='helloasso') AS archivedOperations`),
+    select(db, `SELECT (SELECT count(*) FROM revenue_settings g JOIN sites s ON s.id=g.site
+        WHERE g.channel='stripe' AND g.sealed IS NOT NULL${visible}) AS stripeReady,
+      (SELECT count(*) FROM retired_payment_settings g JOIN sites s ON s.id=g.site
+        WHERE g.channel='helloasso'${visible}) AS retiredLiveConfigurations,
+      (SELECT count(*) FROM revenue_entries g JOIN sites s ON s.id=g.site
+        WHERE g.channel='helloasso'${visible}) AS archivedOperations`),
   ]);
   return { version: revenueVersion, last: last?.version === revenueVersion ? last : null,
     payments: { defaultProvider: null, archivedConnector: 'disabled', ...payments } };

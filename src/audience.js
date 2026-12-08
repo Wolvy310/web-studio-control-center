@@ -1,4 +1,5 @@
 import { filename, slug } from './core.js';
+import { requireWorkspaceSite } from './site-lifecycle.js';
 
 const dayMs = 86_400_000;
 const retentionDays = 180;
@@ -17,11 +18,6 @@ const isoDay = (at) => new Date(at).toISOString().slice(0, 10);
 const problem = (message, status = 400) => Object.assign(new Error(message), { status });
 const select = (db, sql, ...values) => db.prepare(sql).bind(...values).first();
 const domainMatches = (hostname, domains) => domains.some((domain) => hostname === domain || hostname.endsWith('.' + domain));
-
-async function ensureSite(db, site) {
-  if (!slug(site)) throw problem('Site invalide.');
-  if (!await select(db, 'SELECT id FROM sites WHERE id=?', site)) throw problem('Site introuvable.', 404);
-}
 
 function categoryOfReferrer(value, url, site) {
   if (!value) return 'direct';
@@ -71,7 +67,7 @@ export async function recordAudience(db, request, site, page, at = Date.now()) {
 
 export async function configureAudience(db, input, at = Date.now()) {
   const { site, enabled } = input ?? {};
-  await ensureSite(db, site);
+  await requireWorkspaceSite(db, site);
   if (typeof enabled !== 'boolean') throw problem('Choix d’activation invalide.');
   const setting = await select(db, `INSERT INTO audience_settings(site,enabled,since) VALUES(?,?,?)
     ON CONFLICT(site) DO UPDATE SET enabled=excluded.enabled,
@@ -94,7 +90,7 @@ function validateImportedRow(row, position, cutoff, today) {
 
 export async function importAudience(db, input, at = Date.now()) {
   const { site, rows } = input ?? {};
-  await ensureSite(db, site);
+  await requireWorkspaceSite(db, site);
   if (!Array.isArray(rows) || !rows.length || rows.length > importBatchSize) {
     throw problem('Importer de 1 à ' + importBatchSize + ' lignes d’audience par lot.');
   }
@@ -144,7 +140,7 @@ export async function audiencePortfolio(db, siteIds, { days = 30, source = 'nati
 
 export async function audienceSnapshot(db, site, { days = 30, source = 'native', at = Date.now() } = {}) {
   const { from, to } = periodBounds(days, source, at);
-  await ensureSite(db, site);
+  await requireWorkspaceSite(db, site);
   const previousFrom = from - days * dayMs;
   const group = (column, limit) => db.prepare(`SELECT ${column},sum(views) AS views FROM audience_daily
     WHERE site=? AND source=? AND day>=? AND day<? GROUP BY ${column} ORDER BY views DESC,${column} LIMIT ?`)

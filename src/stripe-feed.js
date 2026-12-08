@@ -1,6 +1,7 @@
 import { enc } from './core.js';
 import { recordStripeConnection } from './readiness.js';
 import { incoming, stripeSecret, writeEntry } from './revenue.js';
+import { workspaceSite } from './site-lifecycle.js';
 
 const problem = (message, status = 400) => Object.assign(new Error(message), { status });
 const saleEvents = new Set(['checkout.session.completed', 'checkout.session.async_payment_succeeded']);
@@ -52,7 +53,7 @@ async function signedEvent(request, env, config, at) {
 export async function receiveStripe(request, env, endpoint, at = Date.now()) {
   if (request.method !== 'POST') throw problem('Méthode interdite.', 405);
   const config = await env.DB.prepare("SELECT * FROM revenue_settings WHERE endpoint=? AND channel='stripe'").bind(endpoint).first();
-  if (!config?.sealed) throw problem('Canal Stripe indisponible.', 404);
+  if (!config?.sealed || !await workspaceSite(env.DB, config.site)) throw problem('Canal Stripe indisponible.', 404);
   const event = await signedEvent(request, env, config, at);
   const item = event?.data?.object;
   const occurred = event?.created * 1000;
